@@ -341,6 +341,9 @@ export async function handleRequest(request, env, ctx) {
     if (!row || !safeEqual(token, row.requester_token)) {
       return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
     }
+    if (row.status === 'closed') {
+      return json({ error: 'Ticket đã đóng. Vui lòng tạo yêu cầu mới nếu cần hỗ trợ thêm.' }, 409);
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     const commentId = crypto.randomUUID();
     await env.DB.batch([
@@ -348,7 +351,7 @@ export async function handleRequest(request, env, ctx) {
         (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
         VALUES (?, ?, ?, 'requester', ?, ?, ?, 0, ?)`)
         .bind(ws.workspaceId, commentId, row.id, row.requester_name, row.requester_email, message, nowSec),
-      env.DB.prepare("UPDATE desk_tickets SET status = CASE WHEN status = 'waiting' THEN 'open' ELSE status END, updated_at = ? WHERE workspace_id = ? AND id = ?")
+      env.DB.prepare("UPDATE desk_tickets SET status = CASE WHEN status IN ('waiting', 'resolved') THEN 'open' ELSE status END, resolved_at = CASE WHEN status = 'resolved' THEN NULL ELSE resolved_at END, updated_at = ? WHERE workspace_id = ? AND id = ?")
         .bind(nowSec, ws.workspaceId, row.id),
     ]);
     return json({ ok: true, id: commentId }, 201);
@@ -363,15 +366,16 @@ export async function handleRequest(request, env, ctx) {
     const score = Math.round(Number(body.score || 0));
     if (score < 1 || score > 5) return json({ error: 'Điểm đánh giá phải từ 1 đến 5 sao.' }, 400);
     const row = await env.DB.prepare(
-      'SELECT id, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
+      'SELECT id, status, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
     ).bind(ws.workspaceId, ticketCode).first();
     if (!row || !safeEqual(token, row.requester_token)) {
       return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
     }
+    const nextStatus = row.status === 'resolved' ? 'closed' : (row.status || 'closed');
     await env.DB.prepare(
-      'UPDATE desk_tickets SET csat_score = ?, csat_comment = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
-    ).bind(score, String(body.comment || '').trim().slice(0, 500), Math.floor(Date.now() / 1000), ws.workspaceId, row.id).run();
-    return json({ ok: true, csatScore: score });
+      'UPDATE desk_tickets SET csat_score = ?, csat_comment = ?, status = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
+    ).bind(score, String(body.comment || '').trim().slice(0, 500), nextStatus, Math.floor(Date.now() / 1000), ws.workspaceId, row.id).run();
+    return json({ ok: true, csatScore: score, status: nextStatus });
   }
 
   // --- Agent Workspace APIs ---
@@ -462,9 +466,12 @@ export async function handleRequest(request, env, ctx) {
     const isInternal = body.isInternal ? 1 : 0;
     if (!message) return json({ error: 'Nội dung trả lời trống.' }, 400);
     const row = await env.DB.prepare(
-      'SELECT id, first_response_at FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
+      'SELECT id, status, first_response_at FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
     ).bind(auth.session.workspaceId, id).first();
     if (!row) return json({ error: 'Không tìm thấy ticket.' }, 404);
+    if (row.status === 'closed' && !isInternal) {
+      return json({ error: 'Ticket đã đóng. Chỉ có thể thêm ghi chú nội bộ hoặc mở lại ticket.' }, 409);
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     const commentId = crypto.randomUUID();
     const setFirstResponse = !isInternal && !row.first_response_at;

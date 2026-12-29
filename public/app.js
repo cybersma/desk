@@ -127,7 +127,7 @@ async function openAgentTicket(id) {
       bar.append(statusSel, assignBtn);
       if (ticket.itAssetTicketCode) {
         bar.append(el('span', 'badge ok', `Đã đẩy sang IT Asset: ${ticket.itAssetTicketCode}`));
-      } else {
+      } else if (ticket.status !== 'closed') {
         const escBtn = el('button', 'btn-info btn-sm', 'Đẩy sang IT Asset');
         escBtn.addEventListener('click', async () => {
           escBtn.disabled = true;
@@ -184,17 +184,24 @@ async function openAgentTicket(id) {
 
     // Agent Reply + Docs Picker
     if (state.me?.canManage) {
+      const isClosed = ticket.status === 'closed';
       const replyForm = el('form', 'form-stack');
       const textarea = el('textarea');
       textarea.rows = 3;
-      textarea.placeholder = 'Nhập phản hồi cho người gửi hoặc ghi chú nội bộ...';
+      textarea.placeholder = isClosed
+        ? 'Ticket đã đóng — chỉ có thể lưu ghi chú nội bộ (hoặc đổi trạng thái về Open để trả lời).'
+        : 'Nhập phản hồi cho người gửi hoặc ghi chú nội bộ...';
       textarea.required = true;
       const internalChk = el('input');
       internalChk.type = 'checkbox';
+      if (isClosed) {
+        internalChk.checked = true;
+        internalChk.disabled = true;
+      }
       const chkLabel = el('label');
       chkLabel.style.flexDirection = 'row';
       chkLabel.style.alignItems = 'center';
-      chkLabel.append(internalChk, el('span', '', 'Ghi chú nội bộ (chỉ IT thấy)'));
+      chkLabel.append(internalChk, el('span', '', isClosed ? 'Ghi chú nội bộ (ticket đã đóng)' : 'Ghi chú nội bộ (chỉ IT thấy)'));
 
       const docsBox = el('div', 'docs-picker');
       const docsRow = el('div', 'inline-row');
@@ -221,16 +228,20 @@ async function openAgentTicket(id) {
       docsRow.append(docsQuery, docsBtn);
       docsBox.append(docsRow, docsResults);
 
-      const submitBtn = el('button', 'btn-primary', 'Gửi phản hồi');
+      const submitBtn = el('button', 'btn-primary', isClosed ? 'Lưu ghi chú nội bộ' : 'Gửi phản hồi');
       submitBtn.type = 'submit';
       replyForm.addEventListener('submit', async event => {
         event.preventDefault();
-        await api(`/api/tickets/${encodeURIComponent(ticket.id)}/comments`, {
-          method: 'POST',
-          body: JSON.stringify({ body: textarea.value, isInternal: internalChk.checked }),
-        });
-        toast(internalChk.checked ? 'Đã lưu ghi chú nội bộ.' : 'Đã gửi phản hồi.');
-        await openAgentTicket(ticket.id);
+        try {
+          await api(`/api/tickets/${encodeURIComponent(ticket.id)}/comments`, {
+            method: 'POST',
+            body: JSON.stringify({ body: textarea.value, isInternal: internalChk.checked }),
+          });
+          toast(internalChk.checked ? 'Đã lưu ghi chú nội bộ.' : 'Đã gửi phản hồi.');
+          await openAgentTicket(ticket.id);
+        } catch (err) {
+          toast(err.message);
+        }
       });
       replyForm.append(textarea, chkLabel, docsBox, submitBtn);
       nodes.push(replyForm);
@@ -262,24 +273,32 @@ async function loadPublicTrack(ticketCode, token) {
     }
     nodes.push(el('h3', '', 'Trao đổi'), stack);
 
-    const replyForm = el('form', 'form-stack');
-    const ta = el('textarea');
-    ta.rows = 3;
-    ta.placeholder = 'Phản hồi thêm cho đội IT...';
-    ta.required = true;
-    const btn = el('button', 'btn-primary btn-sm', 'Gửi phản hồi');
-    btn.type = 'submit';
-    replyForm.addEventListener('submit', async e => {
-      e.preventDefault();
-      await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/comments`, {
-        method: 'POST',
-        body: JSON.stringify({ token, body: ta.value }),
+    if (ticket.status === 'closed') {
+      nodes.push(el('p', 'muted', 'Ticket đã đóng. Nếu phát sinh lỗi mới, vui lòng tạo yêu cầu hỗ trợ mới.'));
+    } else {
+      const replyForm = el('form', 'form-stack');
+      const ta = el('textarea');
+      ta.rows = 3;
+      ta.placeholder = 'Phản hồi thêm cho đội IT...';
+      ta.required = true;
+      const btn = el('button', 'btn-primary btn-sm', 'Gửi phản hồi');
+      btn.type = 'submit';
+      replyForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        try {
+          await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/comments`, {
+            method: 'POST',
+            body: JSON.stringify({ token, body: ta.value }),
+          });
+          toast('Đã gửi phản hồi.');
+          await loadPublicTrack(ticketCode, token);
+        } catch (err) {
+          toast(err.message);
+        }
       });
-      toast('Đã gửi phản hồi.');
-      await loadPublicTrack(ticketCode, token);
-    });
-    replyForm.append(ta, btn);
-    nodes.push(replyForm);
+      replyForm.append(ta, btn);
+      nodes.push(replyForm);
+    }
 
     if (['resolved', 'closed'].includes(ticket.status)) {
       const csatBox = el('div', 'csat-row');

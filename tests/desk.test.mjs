@@ -65,11 +65,15 @@ function createMemoryD1() {
     if (q.startsWith('SELECT * FROM desk_tickets WHERE workspace_id = ? ORDER BY')) {
       return { results: tables.get('desk_tickets').filter(r => r.workspace_id === bindings[0]).map(r => ({ ...r })), meta: { changes: 0 } };
     }
-    if (q.startsWith('SELECT id, first_response_at FROM desk_tickets')) {
+    if (q.startsWith('SELECT id, status, first_response_at FROM desk_tickets')) {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.id === bindings[1]);
       return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
     }
-    if (q.startsWith('SELECT id, requester_token FROM desk_tickets')) {
+    if (q.startsWith('SELECT id, status, requester_name, requester_email, requester_token FROM desk_tickets')) {
+      const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.ticket_code.toUpperCase() === bindings[1]);
+      return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
+    }
+    if (q.startsWith('SELECT id, status, requester_token FROM desk_tickets')) {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.ticket_code.toUpperCase() === bindings[1]);
       return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
     }
@@ -79,8 +83,13 @@ function createMemoryD1() {
       return { results: [], meta: { changes: row ? 1 : 0 } };
     }
     if (q.startsWith('UPDATE desk_tickets SET csat_score = ?')) {
-      const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[3] && r.id === bindings[4]);
-      if (row) { row.csat_score = bindings[0]; row.csat_comment = bindings[1]; }
+      const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[4] && r.id === bindings[5]);
+      if (row) { row.csat_score = bindings[0]; row.csat_comment = bindings[1]; row.status = bindings[2]; }
+      return { results: [], meta: { changes: row ? 1 : 0 } };
+    }
+    if (q.startsWith('UPDATE desk_tickets SET status = ?')) {
+      const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[6] && r.id === bindings[7]);
+      if (row) { row.status = bindings[0]; row.priority = bindings[1]; }
       return { results: [], meta: { changes: row ? 1 : 0 } };
     }
     if (q.startsWith('UPDATE desk_tickets SET first_response_at = ?')) {
@@ -235,13 +244,41 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
   assert.equal(escRes.status, 201);
   assert.equal((await escRes.json()).itAssetTicketCode, 'TCK-2026-0099');
 
-  // Public CSAT rating
+  // Resolve ticket -> CSAT auto-closes -> public & public-agent replies return 409, internal note still works
+  await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'resolved' }),
+  }), env);
+
   const csat = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}/csat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ token: cb.requesterToken, score: 5 }),
   }), env);
   assert.equal(csat.status, 200);
+  assert.equal((await csat.json()).status, 'closed');
+
+  const blockedPublicReply = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: cb.requesterToken, body: 'Still talking after close' }),
+  }), env);
+  assert.equal(blockedPublicReply.status, 409);
+
+  const blockedAgentPublicReply = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/tickets/${ticketId}/comments`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ body: 'Public reply after close', isInternal: false }),
+  }), env);
+  assert.equal(blockedAgentPublicReply.status, 409);
+
+  const allowedInternalNote = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/tickets/${ticketId}/comments`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ body: 'Internal audit note', isInternal: true }),
+  }), env);
+  assert.equal(allowedInternalNote.status, 201);
 
   // Snapshot / destroy / restore
   const snap = await exportWorkspaceSnapshot(env.DB, 'ws_mkt');
