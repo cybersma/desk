@@ -128,11 +128,23 @@ async function openAgentTicket(id) {
       if (ticket.itAssetTicketCode) {
         bar.append(el('span', 'badge ok', `Đã đẩy sang IT Asset: ${ticket.itAssetTicketCode}`));
       } else if (ticket.status !== 'closed') {
+        const tplSel = el('select');
+        [
+          ['STANDARD', 'Mẫu thường'],
+          ['DEVICE_SWAP', 'Đổi / sửa thiết bị'],
+          ['ACCESS', 'Cấp quyền / License'],
+          ['MAILING', 'Mailing List'],
+          ['ONBOARDING', 'Nhận việc (Onboarding)'],
+          ['RESIGN', 'Nghỉ việc (Offboarding)'],
+        ].forEach(([v, l]) => tplSel.append(new Option(l, v)));
         const escBtn = el('button', 'btn-info btn-sm', 'Đẩy sang IT Asset');
         escBtn.addEventListener('click', async () => {
           escBtn.disabled = true;
           try {
-            const res = await api(`/api/tickets/${encodeURIComponent(ticket.id)}/escalate-it-asset`, { method: 'POST' });
+            const res = await api(`/api/tickets/${encodeURIComponent(ticket.id)}/escalate-it-asset`, {
+              method: 'POST',
+              body: JSON.stringify({ template: tplSel.value }),
+            });
             toast(`Đã tạo ticket trên IT Asset: ${res.itAssetTicketCode}`);
             await loadAgentQueue();
             await openAgentTicket(ticket.id);
@@ -141,7 +153,7 @@ async function openAgentTicket(id) {
             escBtn.disabled = false;
           }
         });
-        bar.append(escBtn);
+        bar.append(tplSel, escBtn);
       }
       nodes.push(bar);
     }

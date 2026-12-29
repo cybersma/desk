@@ -461,10 +461,19 @@ export async function handleRequest(request, env, ctx) {
     if (row.it_asset_ticket_id) {
       return json({ ok: true, alreadyLinked: true, itAssetTicketId: row.it_asset_ticket_id, itAssetTicketCode: row.it_asset_ticket_code });
     }
+    const body = await readJson(request);
+    const allowedTemplates = ['STANDARD', 'DEVICE_SWAP', 'ONBOARDING', 'RESIGN', 'MAILING', 'ACCESS'];
+    const template = allowedTemplates.includes(String(body.template || '').toUpperCase())
+      ? String(body.template).toUpperCase()
+      : 'STANDARD';
+    const descParts = [];
+    if (row.description) descParts.push(row.description.trim());
+    descParts.push(`Chuyển từ CyberSMA Desk (${row.ticket_code}) bởi ${auth.session.name || auth.session.email} | Người yêu cầu: ${row.requester_name} <${row.requester_email}>`);
     try {
       const itTicket = await escalateTicketToItAsset(env, auth.session.workspaceId, {
         title: `[${row.ticket_code}] ${row.title}`,
-        description: `${row.description || ''}\n\n---\nChuyển từ CyberSMA Desk (${row.ticket_code}) bởi ${auth.session.name || auth.session.email}\nNgười yêu cầu: ${row.requester_name} <${row.requester_email}>`,
+        description: descParts.join(' | '),
+        template,
         category: mapCategoryToItAsset(row.category),
         priority: String(row.priority || 'medium').toUpperCase(),
         fullName: row.requester_name,
@@ -478,10 +487,10 @@ export async function handleRequest(request, env, ctx) {
         env.DB.prepare(`INSERT INTO desk_comments
           (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
           VALUES (?, ?, ?, 'system', 'CyberSMA System', '', ?, 1, ?)`)
-          .bind(auth.session.workspaceId, crypto.randomUUID(), row.id, `Đã đẩy sang IT Asset: ${itTicket.ticketCode} (${itTicket.title}).`, nowSec),
+          .bind(auth.session.workspaceId, crypto.randomUUID(), row.id, `Đã đẩy sang IT Asset (${template}): ${itTicket.ticketCode} (${itTicket.title}).`, nowSec),
       ]);
       trackUsage(ctx, env, auth.session.workspaceId, startMs, 2, 3);
-      return json({ ok: true, itAssetTicketId: itTicket.id, itAssetTicketCode: itTicket.ticketCode }, 201);
+      return json({ ok: true, itAssetTicketId: itTicket.id, itAssetTicketCode: itTicket.ticketCode, template }, 201);
     } catch (err) {
       return json({ error: err?.message || 'Không thể đẩy ticket sang IT Asset.' }, err?.status || 502);
     }
