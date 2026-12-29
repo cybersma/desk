@@ -484,6 +484,31 @@ test('sendOtpEmail falls back to Resend when Microsoft Graph fails', async () =>
   assert.equal(calls.length, 2);
 });
 
+test('sendOtpEmail prefers PLATFORM_SERVICE shared mail when available', async () => {
+  const env = {
+    PLATFORM_SSO_SERVICE_TOKEN: 'desk-token',
+    PLATFORM_SERVICE: {
+      async fetch(req) {
+        assert.equal(new URL(req.url).pathname, '/api/internal/mail/send');
+        assert.equal(req.headers.get('x-portal-service-token'), 'desk-token');
+        const body = JSON.parse(await req.text());
+        assert.equal(body.product, 'desk');
+        assert.equal(body.to, 'a@company.com');
+        return new Response(JSON.stringify({ ok: true, provider: 'm365_graph', product: 'desk' }), { status: 200 });
+      },
+    },
+  };
+  const result = await sendOtpEmail(env, {
+    to: 'a@company.com',
+    code: '112233',
+    fullName: 'Nguyễn Văn A',
+    portalTitle: 'IT Service Desk',
+    workspaceSlug: 'mkt',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.provider, 'platform:m365_graph');
+});
+
 test('autoCloseResolvedTickets closes stale resolved tickets after 3 days and ignores recent ones', async () => {
   const db = createMemoryD1();
   const now = 1_800_000_000;

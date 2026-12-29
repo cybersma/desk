@@ -25,7 +25,7 @@ import {
   restoreWorkspaceSnapshot,
   setWorkspaceLifecycle,
 } from './lifecycle.js';
-import { isMailerConfigured } from './mailer.js';
+import { isMailerConfiguredAsync } from './mailer.js';
 import { sharedDeskUsage } from './usage.js';
 
 const DEFAULT_SLA_MINS = {
@@ -298,7 +298,7 @@ export async function handleRequest(request, env, ctx) {
       portalTitle: ws.portalTitle,
       workspaceSlug: ws.workspaceSlug,
       authMode: 'employee_otp',
-      mailConfigured: isMailerConfigured(env),
+      mailConfigured: await isMailerConfiguredAsync(env),
     });
   }
   if (path === '/api/public/auth/me' && request.method === 'GET') {

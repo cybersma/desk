@@ -36,9 +36,17 @@ export function hasWebhookConfig(env) {
   return Boolean(env?.MAIL_WEBHOOK_URL);
 }
 
+export function hasPlatformMailConfig(env) {
+  return Boolean(
+    (env?.PLATFORM_SERVICE?.fetch || env?.PLATFORM_MAIL_URL)
+    && (env?.PLATFORM_SSO_SERVICE_TOKEN || env?.PORTAL_SERVICE_TOKEN),
+  );
+}
+
 export function resolveConfiguredProviders(env) {
   const preferred = String(env?.MAIL_PROVIDER || '').trim().toLowerCase();
   const available = [];
+  if (hasPlatformMailConfig(env)) available.push('platform_service');
   if (hasM365GraphConfig(env)) available.push('m365_graph');
   if (hasResendConfig(env)) available.push('resend');
   if (hasWebhookConfig(env)) available.push('webhook');
@@ -46,8 +54,65 @@ export function resolveConfiguredProviders(env) {
   return [preferred, ...available.filter(name => name !== preferred)].filter(name => available.includes(name));
 }
 
+export function hasLocalMailProvider(env) {
+  return hasM365GraphConfig(env) || hasResendConfig(env) || hasWebhookConfig(env);
+}
+
 export function isMailerConfigured(env) {
   return resolveConfiguredProviders(env).length > 0;
+}
+
+export async function isMailerConfiguredAsync(env, { fetchImpl = fetch } = {}) {
+  if (hasLocalMailProvider(env)) return true;
+  if (!hasPlatformMailConfig(env)) return false;
+  try {
+    const statusUrl = env.PLATFORM_MAIL_STATUS_URL || 'https://cybersma.org/api/internal/mail/status';
+    const token = env.PLATFORM_SSO_SERVICE_TOKEN || env.PORTAL_SERVICE_TOKEN;
+    const requester = env.PLATFORM_SERVICE?.fetch
+      ? (url, init) => env.PLATFORM_SERVICE.fetch(new Request(String(url), init))
+      : fetchImpl;
+    const res = await requester(statusUrl, {
+      method: 'GET',
+      headers: { 'x-portal-service-token': token },
+    });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    return data?.configured === true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendViaPlatformService(env, payload, fetchImpl = fetch) {
+  const sendUrl = env.PLATFORM_MAIL_URL || 'https://cybersma.org/api/internal/mail/send';
+  const token = env.PLATFORM_SSO_SERVICE_TOKEN || env.PORTAL_SERVICE_TOKEN;
+  const requester = env.PLATFORM_SERVICE?.fetch
+    ? (url, init) => env.PLATFORM_SERVICE.fetch(new Request(String(url), init))
+    : fetchImpl;
+  const res = await requester(sendUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-portal-service-token': token,
+    },
+    body: JSON.stringify({
+      to: payload.to,
+      toName: payload.toName,
+      subject: payload.subject,
+      html: payload.html,
+      text: payload.text,
+      replyTo: payload.replyTo,
+      product: 'desk',
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.ok !== true) {
+    throw Object.assign(
+      new Error(`CyberSMA Platform mail lỗi: ${String(data?.message || data?.error || `HTTP ${res.status}`).slice(0, 200)}`),
+      { status: res.status || 502 },
+    );
+  }
+  return { ok: true, provider: `platform:${data.provider || 'm365_graph'}` };
 }
 
 async function getMicrosoftGraphToken(env, fetchImpl = fetch) {
@@ -170,6 +235,7 @@ export async function sendMail(env, payload, { fetchImpl = fetch } = {}) {
   let lastError = null;
   for (const provider of providers) {
     try {
+      if (provider === 'platform_service') return await sendViaPlatformService(env, payload, fetchImpl);
       if (provider === 'm365_graph') return await sendViaM365Graph(env, payload, fetchImpl);
       if (provider === 'resend') return await sendViaResend(env, payload, fetchImpl);
       if (provider === 'webhook') return await sendViaWebhook(env, payload, fetchImpl);
