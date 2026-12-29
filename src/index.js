@@ -1,0 +1,534 @@
+import {
+  canManageTickets,
+  createSsoSessionResponse,
+  extractTenantDeskSlug,
+  getSession,
+  isPortalServiceAuthorized,
+  publicAuthMe,
+  requestOrigin,
+  upsertSsoUser,
+  verifyPlatformSsoToken,
+} from './auth.js';
+import { clearSessionCookie, randomToken, safeEqual } from './crypto.js';
+import { escalateTicketToItAsset, lookupItAssetDirectory, searchDocsSuggestions } from './integrations.js';
+import {
+  destroyWorkspaceData,
+  exportWorkspaceSnapshot,
+  getWorkspaceLifecycle,
+  restoreWorkspaceSnapshot,
+  setWorkspaceLifecycle,
+} from './lifecycle.js';
+import { sharedDeskUsage } from './usage.js';
+
+const DEFAULT_SLA_MINS = {
+  urgent: { firstResponse: 30, resolution: 240 },
+  high: { firstResponse: 120, resolution: 480 },
+  medium: { firstResponse: 240, resolution: 1440 },
+  low: { firstResponse: 480, resolution: 2880 },
+};
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function healthResponse() {
+  return json({
+    status: 'ok',
+    product: 'desk',
+    contractVersion: '1',
+    deploymentStatus: 'active',
+    db: 'cybersma-saas-shared',
+    prefix: 'desk',
+    timestamp: new Date().toISOString(),
+  });
+}
+
+async function readJson(request) {
+  try {
+    const data = await request.json();
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function mapDeskTicket(row, { includeSecret = false } = {}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const done = ['resolved', 'closed'].includes(row.status);
+  const firstResponseBreached = !row.first_response_at && Number(row.first_response_due_at || 0) < nowSec;
+  const resolutionBreached = !done && Number(row.resolution_due_at || 0) < nowSec;
+  return {
+    id: row.id,
+    ticketCode: row.ticket_code,
+    title: row.title,
+    description: row.description || '',
+    category: row.category || 'support',
+    priority: row.priority || 'medium',
+    status: row.status || 'open',
+    requesterName: row.requester_name,
+    requesterEmail: row.requester_email,
+    ...(includeSecret ? { requesterToken: row.requester_token } : {}),
+    assigneeId: row.assignee_id || null,
+    assigneeName: row.assignee_name || null,
+    firstResponseAt: row.first_response_at ? Number(row.first_response_at) : null,
+    firstResponseDueAt: Number(row.first_response_due_at || 0),
+    resolutionDueAt: Number(row.resolution_due_at || 0),
+    resolvedAt: row.resolved_at ? Number(row.resolved_at) : null,
+    firstResponseBreached,
+    resolutionBreached,
+    csatScore: row.csat_score ? Number(row.csat_score) : null,
+    csatComment: row.csat_comment || null,
+    itAssetTicketId: row.it_asset_ticket_id || null,
+    itAssetTicketCode: row.it_asset_ticket_code || null,
+    createdAt: Number(row.created_at || 0),
+    updatedAt: Number(row.updated_at || 0),
+  };
+}
+
+function mapComment(row) {
+  return {
+    id: row.id,
+    ticketId: row.ticket_id,
+    authorType: row.author_type,
+    authorName: row.author_name,
+    authorEmail: row.author_email || '',
+    body: row.body,
+    isInternal: Number(row.is_internal || 0) === 1,
+    createdAt: Number(row.created_at || 0),
+  };
+}
+
+function trackUsage(ctx, env, workspaceId, startMs, readRows = 1, writeRows = 0) {
+  sharedDeskUsage.record(workspaceId, {
+    requests: 1,
+    cpuMs: Math.max(1, Date.now() - startMs),
+    d1ReadRows: readRows,
+    d1WriteRows: writeRows,
+  });
+  const promise = sharedDeskUsage.maybeFlush(env);
+  if (ctx?.waitUntil) ctx.waitUntil(promise);
+  else promise.catch(() => {});
+}
+
+async function resolvePublicWorkspace(request, env) {
+  const slug = extractTenantDeskSlug(request);
+  if (!slug) return null;
+  const row = await env.DB.prepare(
+    'SELECT workspace_id, workspace_slug, lifecycle_status, portal_title, next_seq FROM desk_workspace_settings WHERE lower(workspace_slug) = lower(?) LIMIT 1',
+  ).bind(slug).first();
+  if (!row) return null;
+  return {
+    workspaceId: row.workspace_id,
+    workspaceSlug: row.workspace_slug,
+    lifecycle: row.lifecycle_status || 'active',
+    portalTitle: row.portal_title || 'IT Service Desk',
+    nextSeq: Number(row.next_seq || 1),
+  };
+}
+
+async function requireSession(request, env, { write = false } = {}) {
+  const session = await getSession(request, env);
+  if (!session) return { error: json({ error: 'Chưa đăng nhập CyberSMA SSO.' }, 401) };
+  const lifecycle = await getWorkspaceLifecycle(env.DB, session.workspaceId);
+  if (lifecycle !== 'active') return { error: json({ error: `Desk của workspace đang ${lifecycle}.` }, 503) };
+  if (write) {
+    if (!canManageTickets(session)) return { error: json({ error: 'Tài khoản Viewer chỉ có quyền xem.' }, 403) };
+    const allowed = await sharedDeskUsage.ensureAllowed(env, session.workspaceId);
+    if (!allowed) {
+      return {
+        error: json({
+          error: 'Workspace đã chạm 100% hạn mức tài nguyên. Bật x2 hạn mức trong CyberSMA Portal để tiếp tục.',
+          errorCode: 'WORKSPACE_QUOTA_EXCEEDED',
+        }, 429),
+      };
+    }
+  }
+  return { session };
+}
+
+async function resolveSlaMinutes(db, workspaceId, priority) {
+  const fallback = DEFAULT_SLA_MINS[priority] || DEFAULT_SLA_MINS.medium;
+  const row = await db.prepare(
+    'SELECT first_response_mins, resolution_mins FROM desk_sla_policies WHERE workspace_id = ? AND priority = ? LIMIT 1',
+  ).bind(workspaceId, priority).first();
+  if (!row) return fallback;
+  return {
+    firstResponse: Number(row.first_response_mins || fallback.firstResponse),
+    resolution: Number(row.resolution_mins || fallback.resolution),
+  };
+}
+
+async function nextTicketCode(db, workspaceId, nowSec) {
+  const settings = await db.prepare(
+    'SELECT next_seq FROM desk_workspace_settings WHERE workspace_id = ? LIMIT 1',
+  ).bind(workspaceId).first();
+  const seq = Math.max(1, Number(settings?.next_seq || 1));
+  await db.prepare(
+    'UPDATE desk_workspace_settings SET next_seq = ?, updated_at = ? WHERE workspace_id = ?',
+  ).bind(seq + 1, nowSec, workspaceId).run();
+  const year = new Date(nowSec * 1000).getUTCFullYear();
+  return `DSK-${year}-${String(seq).padStart(4, '0')}`;
+}
+
+function mapCategoryToItAsset(category) {
+  const map = { hardware: 'DEVICE', software: 'SOFTWARE', network: 'NETWORK', access: 'USER' };
+  return map[category] || 'OTHER';
+}
+
+export async function handleRequest(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const startMs = Date.now();
+
+  if (path === '/api/health') return healthResponse();
+
+  // --- Portal integration endpoints (Service Token) ---
+  if (path.startsWith('/api/integrations/portal/')) {
+    if (!isPortalServiceAuthorized(request, env)) {
+      return json({ error: 'Portal service chưa được xác thực' }, 401);
+    }
+    if (path === '/api/integrations/portal/health' && request.method === 'GET') return healthResponse();
+    const body = await readJson(request);
+    const workspaceId = String(body.workspaceId || '').trim();
+    try {
+      if (path === '/api/integrations/portal/lifecycle' && request.method === 'POST') {
+        return json(await setWorkspaceLifecycle(env.DB, workspaceId, String(body.action || 'resume'), String(body.workspaceSlug || '')));
+      }
+      if (path === '/api/integrations/portal/snapshot' && request.method === 'POST') {
+        return json(await exportWorkspaceSnapshot(env.DB, workspaceId));
+      }
+      if (path === '/api/integrations/portal/destroy' && request.method === 'POST') {
+        return json(await destroyWorkspaceData(env.DB, workspaceId));
+      }
+      if (path === '/api/integrations/portal/restore' && request.method === 'POST') {
+        return json(await restoreWorkspaceSnapshot(env.DB, workspaceId, body.snapshot));
+      }
+    } catch (err) {
+      return json({ error: err?.message || 'Portal operation failed' }, err?.status || 400);
+    }
+    return json({ error: 'Not found' }, 404);
+  }
+
+  // --- CyberSMA SSO ---
+  if (path === '/__desk_access' && request.method === 'GET') {
+    const access = url.searchParams.get('access') || '';
+    if (access) {
+      return Response.redirect(`${requestOrigin(request)}/__desk_sso_callback?access=${encodeURIComponent(access)}`, 302);
+    }
+    const startUrl = env.PLATFORM_SSO_START_URL;
+    if (!startUrl) return new Response('SSO Platform chưa được cấu hình', { status: 503 });
+    const target = new URL(startUrl);
+    target.searchParams.set('product', 'desk');
+    target.searchParams.set('return_to', `${requestOrigin(request)}/__desk_sso_callback`);
+    return Response.redirect(target.toString(), 302);
+  }
+  if (path === '/__desk_sso_callback' && request.method === 'GET') {
+    const access = url.searchParams.get('access') || '';
+    if (!access) return Response.redirect(`${requestOrigin(request)}/__desk_access`, 302);
+    try {
+      const identity = await verifyPlatformSsoToken(access, env);
+      const userId = await upsertSsoUser(env.DB, identity);
+      return await createSsoSessionResponse(identity, userId, env, '/');
+    } catch (err) {
+      return new Response(err?.message || 'SSO không thành công', { status: 401 });
+    }
+  }
+  if (path === '/api/auth/me' && request.method === 'GET') {
+    const session = await getSession(request, env);
+    return json(publicAuthMe(session));
+  }
+  if (path === '/api/auth/logout' && request.method === 'POST') {
+    return new Response(JSON.stringify({ authenticated: false }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'set-cookie': clearSessionCookie(),
+      },
+    });
+  }
+
+  // --- Public Self-Service Portal ---
+  if (path === '/api/public/info' && request.method === 'GET') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
+    if (ws.lifecycle !== 'active') return json({ error: `Desk đang ở trạng thái ${ws.lifecycle}.` }, 503);
+    return json({ portalTitle: ws.portalTitle, workspaceSlug: ws.workspaceSlug });
+  }
+  if (path === '/api/public/docs-suggest' && request.method === 'GET') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws || ws.lifecycle !== 'active') return json({ items: [] });
+    const q = url.searchParams.get('q') || '';
+    if (q.trim().length < 2) return json({ items: [] });
+    const result = await searchDocsSuggestions(env, ws.workspaceId, q, { includeInternal: false, limit: 4 });
+    return json(result);
+  }
+  if (path === '/api/public/tickets' && request.method === 'POST') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
+    if (ws.lifecycle !== 'active') return json({ error: `Desk đang tạm dừng (${ws.lifecycle}).` }, 503);
+    const body = await readJson(request);
+    const title = String(body.title || '').trim().slice(0, 200);
+    const description = String(body.description || '').trim().slice(0, 4000);
+    const requesterName = String(body.requesterName || '').trim().slice(0, 120);
+    const requesterEmail = String(body.requesterEmail || '').trim().toLowerCase().slice(0, 160);
+    if (!title || !requesterName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requesterEmail)) {
+      return json({ error: 'Vui lòng nhập đầy đủ họ tên, email hợp lệ và tiêu đề yêu cầu.' }, 400);
+    }
+    const priority = ['low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : 'medium';
+    const category = ['hardware', 'software', 'access', 'network', 'support', 'other'].includes(body.category) ? body.category : 'support';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sla = await resolveSlaMinutes(env.DB, ws.workspaceId, priority);
+    const ticketCode = await nextTicketCode(env.DB, ws.workspaceId, nowSec);
+    const id = crypto.randomUUID();
+    const requesterToken = randomToken(18);
+    await env.DB.prepare(`INSERT INTO desk_tickets
+      (workspace_id, id, ticket_code, title, description, category, priority, status, requester_name, requester_email, requester_token,
+       first_response_due_at, resolution_due_at, docs_refs_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, '[]', ?, ?)`)
+      .bind(
+        ws.workspaceId, id, ticketCode, title, description, category, priority,
+        requesterName, requesterEmail, requesterToken,
+        nowSec + sla.firstResponse * 60,
+        nowSec + sla.resolution * 60,
+        nowSec, nowSec,
+      ).run();
+    trackUsage(ctx, env, ws.workspaceId, startMs, 3, 3);
+    return json({
+      ok: true,
+      ticketCode,
+      requesterToken,
+      trackingUrl: `${requestOrigin(request)}/#track=${encodeURIComponent(ticketCode)}&token=${encodeURIComponent(requesterToken)}`,
+      firstResponseDueAt: nowSec + sla.firstResponse * 60,
+      resolutionDueAt: nowSec + sla.resolution * 60,
+    }, 201);
+  }
+  const trackMatch = /^\/api\/public\/tickets\/([^/]+)$/.exec(path);
+  if (trackMatch && request.method === 'GET') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws || ws.lifecycle !== 'active') return json({ error: 'Không tìm thấy Desk.' }, 404);
+    const ticketCode = decodeURIComponent(trackMatch[1]).toUpperCase();
+    const token = String(url.searchParams.get('token') || '');
+    const row = await env.DB.prepare(
+      'SELECT * FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
+    ).bind(ws.workspaceId, ticketCode).first();
+    if (!row || !safeEqual(token, row.requester_token)) {
+      return json({ error: 'Mã ticket hoặc token tra cứu không hợp lệ.' }, 404);
+    }
+    const commentsRes = await env.DB.prepare(
+      'SELECT * FROM desk_comments WHERE workspace_id = ? AND ticket_id = ? AND is_internal = 0 ORDER BY created_at ASC',
+    ).bind(ws.workspaceId, row.id).all();
+    return json({ ticket: mapDeskTicket(row), comments: (commentsRes?.results || []).map(mapComment) });
+  }
+  const trackReplyMatch = /^\/api\/public\/tickets\/([^/]+)\/comments$/.exec(path);
+  if (trackReplyMatch && request.method === 'POST') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws || ws.lifecycle !== 'active') return json({ error: 'Không tìm thấy Desk.' }, 404);
+    const ticketCode = decodeURIComponent(trackReplyMatch[1]).toUpperCase();
+    const body = await readJson(request);
+    const token = String(body.token || '');
+    const message = String(body.body || '').trim().slice(0, 4000);
+    if (!message) return json({ error: 'Nội dung phản hồi trống.' }, 400);
+    const row = await env.DB.prepare(
+      'SELECT id, status, requester_name, requester_email, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
+    ).bind(ws.workspaceId, ticketCode).first();
+    if (!row || !safeEqual(token, row.requester_token)) {
+      return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const commentId = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO desk_comments
+        (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
+        VALUES (?, ?, ?, 'requester', ?, ?, ?, 0, ?)`)
+        .bind(ws.workspaceId, commentId, row.id, row.requester_name, row.requester_email, message, nowSec),
+      env.DB.prepare("UPDATE desk_tickets SET status = CASE WHEN status = 'waiting' THEN 'open' ELSE status END, updated_at = ? WHERE workspace_id = ? AND id = ?")
+        .bind(nowSec, ws.workspaceId, row.id),
+    ]);
+    return json({ ok: true, id: commentId }, 201);
+  }
+  const csatMatch = /^\/api\/public\/tickets\/([^/]+)\/csat$/.exec(path);
+  if (csatMatch && request.method === 'POST') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws || ws.lifecycle !== 'active') return json({ error: 'Không tìm thấy Desk.' }, 404);
+    const ticketCode = decodeURIComponent(csatMatch[1]).toUpperCase();
+    const body = await readJson(request);
+    const token = String(body.token || '');
+    const score = Math.round(Number(body.score || 0));
+    if (score < 1 || score > 5) return json({ error: 'Điểm đánh giá phải từ 1 đến 5 sao.' }, 400);
+    const row = await env.DB.prepare(
+      'SELECT id, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
+    ).bind(ws.workspaceId, ticketCode).first();
+    if (!row || !safeEqual(token, row.requester_token)) {
+      return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
+    }
+    await env.DB.prepare(
+      'UPDATE desk_tickets SET csat_score = ?, csat_comment = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
+    ).bind(score, String(body.comment || '').trim().slice(0, 500), Math.floor(Date.now() / 1000), ws.workspaceId, row.id).run();
+    return json({ ok: true, csatScore: score });
+  }
+
+  // --- Agent Workspace APIs ---
+  if (path === '/api/tickets' && request.method === 'GET') {
+    const auth = await requireSession(request, env);
+    if (auth.error) return auth.error;
+    const status = url.searchParams.get('status') || '';
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+    const res = status
+      ? await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100').bind(auth.session.workspaceId, status).all()
+      : await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100').bind(auth.session.workspaceId).all();
+    let tickets = (res?.results || []).map(row => mapDeskTicket(row));
+    if (q) {
+      tickets = tickets.filter(t =>
+        (`${t.ticketCode} ${t.title} ${t.requesterName} ${t.requesterEmail}`).toLowerCase().includes(q),
+      );
+    }
+    const counts = {
+      open: tickets.filter(t => t.status === 'open').length,
+      in_progress: tickets.filter(t => t.status === 'in_progress').length,
+      waiting: tickets.filter(t => t.status === 'waiting').length,
+      resolved: tickets.filter(t => ['resolved', 'closed'].includes(t.status)).length,
+      breached: tickets.filter(t => t.resolutionBreached || t.firstResponseBreached).length,
+    };
+    trackUsage(ctx, env, auth.session.workspaceId, startMs, 10, 0);
+    return json({ tickets, counts });
+  }
+
+  if (path === '/api/docs/search' && request.method === 'GET') {
+    const auth = await requireSession(request, env);
+    if (auth.error) return auth.error;
+    const q = url.searchParams.get('q') || '';
+    return json(await searchDocsSuggestions(env, auth.session.workspaceId, q, { includeInternal: true, limit: 8 }));
+  }
+
+  if (path === '/api/it-asset/directory' && request.method === 'GET') {
+    const auth = await requireSession(request, env);
+    if (auth.error) return auth.error;
+    const q = url.searchParams.get('q') || '';
+    return json(await lookupItAssetDirectory(env, auth.session.workspaceId, q));
+  }
+
+  const escalateMatch = /^\/api\/tickets\/([^/]+)\/escalate-it-asset$/.exec(path);
+  if (escalateMatch && request.method === 'POST') {
+    const auth = await requireSession(request, env, { write: true });
+    if (auth.error) return auth.error;
+    const id = decodeURIComponent(escalateMatch[1]);
+    const row = await env.DB.prepare(
+      'SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
+    ).bind(auth.session.workspaceId, id).first();
+    if (!row) return json({ error: 'Không tìm thấy ticket Desk.' }, 404);
+    if (row.it_asset_ticket_id) {
+      return json({ ok: true, alreadyLinked: true, itAssetTicketId: row.it_asset_ticket_id, itAssetTicketCode: row.it_asset_ticket_code });
+    }
+    try {
+      const itTicket = await escalateTicketToItAsset(env, auth.session.workspaceId, {
+        title: `[${row.ticket_code}] ${row.title}`,
+        description: `${row.description || ''}\n\n---\nChuyển từ CyberSMA Desk (${row.ticket_code}) bởi ${auth.session.name || auth.session.email}\nNgười yêu cầu: ${row.requester_name} <${row.requester_email}>`,
+        category: mapCategoryToItAsset(row.category),
+        priority: String(row.priority || 'medium').toUpperCase(),
+        fullName: row.requester_name,
+        email: row.requester_email,
+        createdBy: auth.session.email,
+      });
+      const nowSec = Math.floor(Date.now() / 1000);
+      await env.DB.batch([
+        env.DB.prepare('UPDATE desk_tickets SET it_asset_ticket_id = ?, it_asset_ticket_code = ?, updated_at = ? WHERE workspace_id = ? AND id = ?')
+          .bind(itTicket.id, itTicket.ticketCode, nowSec, auth.session.workspaceId, row.id),
+        env.DB.prepare(`INSERT INTO desk_comments
+          (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
+          VALUES (?, ?, ?, 'system', 'CyberSMA System', '', ?, 1, ?)`)
+          .bind(auth.session.workspaceId, crypto.randomUUID(), row.id, `Đã đẩy sang IT Asset: ${itTicket.ticketCode} (${itTicket.title}).`, nowSec),
+      ]);
+      trackUsage(ctx, env, auth.session.workspaceId, startMs, 2, 3);
+      return json({ ok: true, itAssetTicketId: itTicket.id, itAssetTicketCode: itTicket.ticketCode }, 201);
+    } catch (err) {
+      return json({ error: err?.message || 'Không thể đẩy ticket sang IT Asset.' }, err?.status || 502);
+    }
+  }
+
+  const commentsMatch = /^\/api\/tickets\/([^/]+)\/comments$/.exec(path);
+  if (commentsMatch && request.method === 'POST') {
+    const auth = await requireSession(request, env, { write: true });
+    if (auth.error) return auth.error;
+    const id = decodeURIComponent(commentsMatch[1]);
+    const body = await readJson(request);
+    const message = String(body.body || '').trim().slice(0, 4000);
+    const isInternal = body.isInternal ? 1 : 0;
+    if (!message) return json({ error: 'Nội dung trả lời trống.' }, 400);
+    const row = await env.DB.prepare(
+      'SELECT id, first_response_at FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
+    ).bind(auth.session.workspaceId, id).first();
+    if (!row) return json({ error: 'Không tìm thấy ticket.' }, 404);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const commentId = crypto.randomUUID();
+    const setFirstResponse = !isInternal && !row.first_response_at;
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO desk_comments
+        (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
+        VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, ?)`)
+        .bind(auth.session.workspaceId, commentId, row.id, auth.session.name || auth.session.email, auth.session.email, message, isInternal, nowSec),
+      env.DB.prepare(
+        setFirstResponse
+          ? "UPDATE desk_tickets SET first_response_at = ?, status = CASE WHEN status = 'open' THEN 'in_progress' ELSE status END, updated_at = ? WHERE workspace_id = ? AND id = ?"
+          : 'UPDATE desk_tickets SET updated_at = ? WHERE workspace_id = ? AND id = ?',
+      ).bind(...(setFirstResponse ? [nowSec, nowSec, auth.session.workspaceId, row.id] : [nowSec, auth.session.workspaceId, row.id])),
+    ]);
+    trackUsage(ctx, env, auth.session.workspaceId, startMs, 2, 3);
+    return json({ ok: true, id: commentId, isInternal: isInternal === 1 }, 201);
+  }
+
+  const ticketMatch = /^\/api\/tickets\/([^/]+)$/.exec(path);
+  if (ticketMatch) {
+    const id = decodeURIComponent(ticketMatch[1]);
+    if (request.method === 'GET') {
+      const auth = await requireSession(request, env);
+      if (auth.error) return auth.error;
+      const row = await env.DB.prepare(
+        'SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
+      ).bind(auth.session.workspaceId, id).first();
+      if (!row) return json({ error: 'Không tìm thấy ticket.' }, 404);
+      const commentsRes = await env.DB.prepare(
+        'SELECT * FROM desk_comments WHERE workspace_id = ? AND ticket_id = ? ORDER BY created_at ASC',
+      ).bind(auth.session.workspaceId, row.id).all();
+      const itAsset = await lookupItAssetDirectory(env, auth.session.workspaceId, row.requester_email);
+      return json({
+        ticket: mapDeskTicket(row),
+        comments: (commentsRes?.results || []).map(mapComment),
+        itAssetContext: itAsset,
+      });
+    }
+    if (request.method === 'PATCH') {
+      const auth = await requireSession(request, env, { write: true });
+      if (auth.error) return auth.error;
+      const existing = await env.DB.prepare(
+        'SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1',
+      ).bind(auth.session.workspaceId, id).first();
+      if (!existing) return json({ error: 'Không tìm thấy ticket.' }, 404);
+      const body = await readJson(request);
+      const status = ['open', 'in_progress', 'waiting', 'resolved', 'closed'].includes(body.status) ? body.status : existing.status;
+      const priority = ['low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : existing.priority;
+      const assigneeId = body.assignToMe ? auth.session.userId : (body.assigneeId !== undefined ? body.assigneeId : existing.assignee_id);
+      const assigneeName = body.assignToMe ? (auth.session.name || auth.session.email) : (body.assigneeName !== undefined ? body.assigneeName : existing.assignee_name);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const resolvedAt = ['resolved', 'closed'].includes(status) ? (existing.resolved_at || nowSec) : null;
+      await env.DB.prepare(
+        'UPDATE desk_tickets SET status = ?, priority = ?, assignee_id = ?, assignee_name = ?, resolved_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
+      ).bind(status, priority, assigneeId, assigneeName, resolvedAt, nowSec, auth.session.workspaceId, id).run();
+      trackUsage(ctx, env, auth.session.workspaceId, startMs, 1, 2);
+      return json({ ok: true, id, status, priority, assigneeName });
+    }
+  }
+
+  if (path.startsWith('/api/')) return json({ error: 'Not found' }, 404);
+  return env.ASSETS.fetch(request);
+}
+
+export default {
+  fetch: handleRequest,
+};

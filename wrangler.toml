@@ -1,0 +1,39 @@
+name = "cybersma-desk"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[assets]
+binding = "ASSETS"
+directory = "./public"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/__desk_access", "/__desk_sso_callback"]
+
+[vars]
+PRODUCT_CODE = "desk"
+PRODUCT_PREFIX = "desk"
+PLATFORM_SSO_START_URL = "https://cybersma.org/api/auth/sso/start"
+PLATFORM_SSO_VERIFY_URL = "https://cybersma.org/api/internal/desk/sso/verify"
+PLATFORM_USAGE_INGEST_URL = "https://cybersma.org/api/internal/usage/ingest"
+PLATFORM_USAGE_STATUS_URL = "https://cybersma.org/api/internal/usage/status"
+DOCS_INTERNAL_URL = "https://cybersma-docs.nguyenmanmkt.workers.dev"
+IT_ASSET_INTERNAL_URL = "https://it-asset.nguyenmanmkt.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cybersma-saas-shared"
+database_id = "f7b15248-1218-4fc4-bcbb-0ddc1a49adb6"
+migrations_dir = "migrations"
+migrations_table = "desk_d1_migrations"
+
+[[services]]
+binding = "PLATFORM_SERVICE"
+service = "cybersma-platform"
+
+[[services]]
+binding = "DOCS_SERVICE"
+service = "cybersma-docs"
+
+[[services]]
+binding = "IT_ASSET_SERVICE"
+service = "it-asset"

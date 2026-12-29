@@ -1,0 +1,427 @@
+const state = { me: null, mode: 'submit', tickets: [], selectedId: null };
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function toast(msg) {
+  const node = document.getElementById('toast');
+  if (!node) return;
+  node.textContent = msg;
+  node.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { node.hidden = true; }, 3500);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: options.body ? { 'content-type': 'application/json' } : undefined,
+    ...options,
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body;
+}
+
+function formatDate(unixSec) {
+  if (!unixSec) return '';
+  return new Date(Number(unixSec) * 1000).toLocaleString('vi-VN');
+}
+
+function switchMode(mode) {
+  state.mode = mode;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('is-active', b.dataset.mode === mode));
+  document.getElementById('view-submit').hidden = mode !== 'submit';
+  document.getElementById('view-track').hidden = mode !== 'track';
+  document.getElementById('view-agent').hidden = mode !== 'agent';
+  if (mode === 'agent') loadAgentQueue();
+}
+
+function slaBadge(ticket) {
+  if (['resolved', 'closed'].includes(ticket.status)) return el('span', 'badge ok', 'Hoàn tất');
+  if (ticket.resolutionBreached || ticket.firstResponseBreached) return el('span', 'badge breach', 'Quá hạn SLA');
+  const minsLeft = Math.max(0, Math.round((ticket.resolutionDueAt - Math.floor(Date.now() / 1000)) / 60));
+  return el('span', minsLeft < 120 ? 'badge warn' : 'badge ok', `SLA còn ${minsLeft >= 60 ? `${Math.round(minsLeft / 60)}h` : `${minsLeft}p`}`);
+}
+
+async function loadAgentQueue() {
+  try {
+    const status = document.getElementById('agent-status-filter').value;
+    const q = document.getElementById('agent-search').value.trim();
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (q) params.set('q', q);
+    const data = await api(`/api/tickets${params.toString() ? `?${params}` : ''}`);
+    state.tickets = data.tickets || [];
+
+    const m = document.getElementById('agent-metrics');
+    const c = data.counts || {};
+    const metric = (label, value, danger = false) => {
+      const box = el('div', `metric${danger ? ' danger' : ''}`);
+      box.append(el('small', '', label), el('strong', '', value));
+      return box;
+    };
+    m.replaceChildren(
+      metric('Đang mở', c.open || 0),
+      metric('Đang xử lý', c.in_progress || 0),
+      metric('Chờ phản hồi', c.waiting || 0),
+      metric('Quá hạn SLA', c.breached || 0, (c.breached || 0) > 0),
+      metric('Đã xử lý', c.resolved || 0),
+    );
+
+    const list = document.getElementById('agent-ticket-list');
+    if (!state.tickets.length) {
+      list.replaceChildren(el('p', 'muted', 'Không có ticket nào phù hợp.'));
+      return;
+    }
+    list.replaceChildren(...state.tickets.map(t => {
+      const row = el('button', `ticket-row${state.selectedId === t.id ? ' is-active' : ''}`);
+      row.type = 'button';
+      const top = el('div', 'badges');
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
+      if (t.itAssetTicketCode) top.append(el('span', 'badge warn', `IT Asset: ${t.itAssetTicketCode}`));
+      row.append(top, el('strong', '', t.title), el('small', '', `${t.requesterName} · ${t.requesterEmail} · ${t.status}`));
+      row.addEventListener('click', () => openAgentTicket(t.id));
+      return row;
+    }));
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function openAgentTicket(id) {
+  state.selectedId = id;
+  try {
+    const { ticket, comments, itAssetContext } = await api(`/api/tickets/${encodeURIComponent(id)}`);
+    const host = document.getElementById('agent-detail');
+    const nodes = [];
+
+    const badges = el('div', 'badges');
+    badges.append(el('span', 'badge info', ticket.ticketCode), el('span', 'badge', ticket.status), el('span', 'badge', ticket.priority), slaBadge(ticket));
+    if (ticket.csatScore) badges.append(el('span', 'badge ok', `CSAT: ${ticket.csatScore}/5 ★`));
+    nodes.push(badges, el('h2', '', ticket.title), el('p', 'muted', `${ticket.requesterName} <${ticket.requesterEmail}> · Tạo lúc ${formatDate(ticket.createdAt)}`));
+    if (ticket.description) nodes.push(el('p', '', ticket.description));
+
+    // Action bar (status + assign + escalate to IT Asset)
+    if (state.me?.canManage) {
+      const bar = el('div', 'inline-row');
+      const statusSel = el('select');
+      [['open', 'Open'], ['in_progress', 'Đang xử lý'], ['waiting', 'Chờ phản hồi'], ['resolved', 'Đã xử lý'], ['closed', 'Đóng']].forEach(([v, l]) => statusSel.append(new Option(l, v, false, v === ticket.status)));
+      statusSel.addEventListener('change', async () => {
+        await api(`/api/tickets/${encodeURIComponent(ticket.id)}`, { method: 'PATCH', body: JSON.stringify({ status: statusSel.value }) });
+        toast('Đã cập nhật trạng thái.');
+        await loadAgentQueue();
+        await openAgentTicket(ticket.id);
+      });
+      const assignBtn = el('button', 'btn-ghost btn-sm', ticket.assigneeName ? `Phụ trách: ${ticket.assigneeName}` : 'Nhận xử lý');
+      assignBtn.addEventListener('click', async () => {
+        await api(`/api/tickets/${encodeURIComponent(ticket.id)}`, { method: 'PATCH', body: JSON.stringify({ assignToMe: true, status: 'in_progress' }) });
+        toast('Đã nhận ticket.');
+        await loadAgentQueue();
+        await openAgentTicket(ticket.id);
+      });
+      bar.append(statusSel, assignBtn);
+      if (ticket.itAssetTicketCode) {
+        bar.append(el('span', 'badge ok', `Đã đẩy sang IT Asset: ${ticket.itAssetTicketCode}`));
+      } else {
+        const escBtn = el('button', 'btn-info btn-sm', 'Đẩy sang IT Asset');
+        escBtn.addEventListener('click', async () => {
+          escBtn.disabled = true;
+          try {
+            const res = await api(`/api/tickets/${encodeURIComponent(ticket.id)}/escalate-it-asset`, { method: 'POST' });
+            toast(`Đã tạo ticket trên IT Asset: ${res.itAssetTicketCode}`);
+            await loadAgentQueue();
+            await openAgentTicket(ticket.id);
+          } catch (err) {
+            toast(err.message);
+            escBtn.disabled = false;
+          }
+        });
+        bar.append(escBtn);
+      }
+      nodes.push(bar);
+    }
+
+    // IT Asset Context Box (Pha 2)
+    const itBox = el('div', 'it-context-box');
+    itBox.append(el('strong', '', 'Thiết bị & License từ IT Asset:'));
+    if (itAssetContext?.available && itAssetContext.employees?.length) {
+      for (const emp of itAssetContext.employees) {
+        const sub = el('div');
+        sub.append(el('div', '', `${emp.fullName} (${emp.department || 'Chưa rõ phòng ban'}) — ${emp.email}`));
+        const ul = el('ul', 'it-device-list');
+        (emp.laptops || []).forEach(l => ul.append(el('li', '', `Laptop: ${l.model || l.serialNumber} (${l.serialNumber})`)));
+        (emp.desktopPcs || []).forEach(p => ul.append(el('li', '', `PC: ${p.assetCode || p.model || p.id}`)));
+        (emp.monitors || []).forEach(m => ul.append(el('li', '', `Màn hình: ${m.assetCode || m.model || m.id}`)));
+        (emp.licenses || []).forEach(lic => ul.append(el('li', '', `License: ${lic.softwareName || lic.name}`)));
+        if (!ul.children.length) ul.append(el('li', '', 'Chưa gắn thiết bị nào.'));
+        sub.append(ul);
+        itBox.append(sub);
+      }
+    } else if (itAssetContext?.configured === false) {
+      itBox.append(el('div', 'muted', 'Chưa cấu hình IT Asset Service token.'));
+    } else {
+      itBox.append(el('div', 'muted', `Không tìm thấy hồ sơ "${ticket.requesterEmail}" trong IT Asset.`));
+    }
+    nodes.push(itBox);
+
+    // Comments
+    nodes.push(el('h3', '', `Trao đổi (${comments.length})`));
+    const stack = el('div', 'comment-stack');
+    for (const c of comments) {
+      const box = el('div', `comment${c.isInternal ? ' internal' : ''}${c.authorType === 'system' ? ' system' : ''}`);
+      const meta = el('div', 'comment-meta');
+      meta.append(el('span', '', `${c.authorName}${c.isInternal ? ' · Ghi chú nội bộ' : ''}`), el('span', '', formatDate(c.createdAt)));
+      box.append(meta, el('div', '', c.body));
+      stack.append(box);
+    }
+    if (!comments.length) stack.append(el('p', 'muted', 'Chưa có phản hồi nào.'));
+    nodes.push(stack);
+
+    // Agent Reply + Docs Picker
+    if (state.me?.canManage) {
+      const replyForm = el('form', 'form-stack');
+      const textarea = el('textarea');
+      textarea.rows = 3;
+      textarea.placeholder = 'Nhập phản hồi cho người gửi hoặc ghi chú nội bộ...';
+      textarea.required = true;
+      const internalChk = el('input');
+      internalChk.type = 'checkbox';
+      const chkLabel = el('label');
+      chkLabel.style.flexDirection = 'row';
+      chkLabel.style.alignItems = 'center';
+      chkLabel.append(internalChk, el('span', '', 'Ghi chú nội bộ (chỉ IT thấy)'));
+
+      const docsBox = el('div', 'docs-picker');
+      const docsRow = el('div', 'inline-row');
+      const docsQuery = el('input');
+      docsQuery.placeholder = 'Tìm SOP / Runbook từ CyberSMA Docs để chèn link...';
+      const docsBtn = el('button', 'btn-ghost btn-sm', 'Tìm Docs');
+      docsBtn.type = 'button';
+      const docsResults = el('div', 'suggest-list');
+      docsBtn.addEventListener('click', async () => {
+        const res = await api(`/api/docs/search?q=${encodeURIComponent(docsQuery.value.trim())}`);
+        docsResults.replaceChildren(...(res.items || []).map(item => {
+          const r = el('div', 'suggest-item');
+          const lbl = el('span', '', `${item.title} (${item.visibility === 'public' ? 'Public' : 'Nội bộ IT'})`);
+          const insert = el('button', 'btn-ghost btn-sm', 'Chèn');
+          insert.type = 'button';
+          insert.addEventListener('click', () => {
+            textarea.value += `${textarea.value ? '\n' : ''}Hướng dẫn tham khảo: ${item.title}${item.url ? ` — ${item.url}` : ''}`;
+          });
+          r.append(lbl, insert);
+          return r;
+        }));
+        if (!(res.items || []).length) docsResults.replaceChildren(el('small', 'muted', 'Không tìm thấy bài phù hợp trong Docs.'));
+      });
+      docsRow.append(docsQuery, docsBtn);
+      docsBox.append(docsRow, docsResults);
+
+      const submitBtn = el('button', 'btn-primary', 'Gửi phản hồi');
+      submitBtn.type = 'submit';
+      replyForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        await api(`/api/tickets/${encodeURIComponent(ticket.id)}/comments`, {
+          method: 'POST',
+          body: JSON.stringify({ body: textarea.value, isInternal: internalChk.checked }),
+        });
+        toast(internalChk.checked ? 'Đã lưu ghi chú nội bộ.' : 'Đã gửi phản hồi.');
+        await openAgentTicket(ticket.id);
+      });
+      replyForm.append(textarea, chkLabel, docsBox, submitBtn);
+      nodes.push(replyForm);
+    }
+
+    host.replaceChildren(...nodes);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function loadPublicTrack(ticketCode, token) {
+  try {
+    const { ticket, comments } = await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}?token=${encodeURIComponent(token)}`);
+    const host = document.getElementById('track-detail');
+    host.hidden = false;
+    const nodes = [
+      el('h2', '', `${ticket.ticketCode} — ${ticket.title}`),
+      el('div', 'badges'),
+      el('p', 'muted', `Trạng thái: ${ticket.status} · Ưu tiên: ${ticket.priority}`),
+    ];
+    nodes[1].append(slaBadge(ticket));
+    if (ticket.description) nodes.push(el('p', '', ticket.description));
+    const stack = el('div', 'comment-stack');
+    for (const c of comments) {
+      const box = el('div', 'comment');
+      box.append(el('div', 'comment-meta', `${c.authorName} · ${formatDate(c.createdAt)}`), el('div', '', c.body));
+      stack.append(box);
+    }
+    nodes.push(el('h3', '', 'Trao đổi'), stack);
+
+    const replyForm = el('form', 'form-stack');
+    const ta = el('textarea');
+    ta.rows = 3;
+    ta.placeholder = 'Phản hồi thêm cho đội IT...';
+    ta.required = true;
+    const btn = el('button', 'btn-primary btn-sm', 'Gửi phản hồi');
+    btn.type = 'submit';
+    replyForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ token, body: ta.value }),
+      });
+      toast('Đã gửi phản hồi.');
+      await loadPublicTrack(ticketCode, token);
+    });
+    replyForm.append(ta, btn);
+    nodes.push(replyForm);
+
+    if (['resolved', 'closed'].includes(ticket.status)) {
+      const csatBox = el('div', 'csat-row');
+      csatBox.append(el('strong', '', ticket.csatScore ? `Đánh giá của bạn: ${ticket.csatScore}/5 ★` : 'Đánh giá hỗ trợ:'));
+      if (!ticket.csatScore) {
+        [1, 2, 3, 4, 5].forEach(score => {
+          const sbtn = el('button', 'btn-ghost btn-sm', `${score} ★`);
+          sbtn.type = 'button';
+          sbtn.addEventListener('click', async () => {
+            await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/csat`, {
+              method: 'POST',
+              body: JSON.stringify({ token, score }),
+            });
+            toast('Cảm ơn bạn đã đánh giá!');
+            await loadPublicTrack(ticketCode, token);
+          });
+          csatBox.append(sbtn);
+        });
+      }
+      nodes.push(csatBox);
+    }
+    host.replaceChildren(...nodes);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function bindEvents() {
+  document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
+
+  let suggestTimer;
+  document.getElementById('ticket-title-input').addEventListener('input', event => {
+    clearTimeout(suggestTimer);
+    const q = event.target.value.trim();
+    const box = document.getElementById('docs-suggest-box');
+    if (q.length < 3) { box.hidden = true; return; }
+    suggestTimer = setTimeout(async () => {
+      try {
+        const res = await api(`/api/public/docs-suggest?q=${encodeURIComponent(q)}`);
+        const items = res.items || [];
+        if (!items.length) { box.hidden = true; return; }
+        box.hidden = false;
+        document.getElementById('docs-suggest-list').replaceChildren(...items.map(item => {
+          const row = el('div', 'suggest-item');
+          row.append(el('span', '', item.title));
+          if (item.url && /^https:\/\//.test(item.url)) {
+            const a = el('a', '', 'Xem hướng dẫn ↗');
+            a.href = item.url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            row.append(a);
+          }
+          return row;
+        }));
+      } catch {
+        box.hidden = true;
+      }
+    }, 280);
+  });
+
+  document.getElementById('submit-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    try {
+      const res = await api('/api/public/tickets', {
+        method: 'POST',
+        body: JSON.stringify({
+          requesterName: form.requesterName.value,
+          requesterEmail: form.requesterEmail.value,
+          title: form.title.value,
+          category: form.category.value,
+          priority: form.priority.value,
+          description: form.description.value,
+        }),
+      });
+      form.reset();
+      document.getElementById('docs-suggest-box').hidden = true;
+      const box = document.getElementById('submit-result');
+      box.hidden = false;
+      const link = el('a', '', 'Mở link theo dõi ticket ↗');
+      link.href = res.trackingUrl;
+      box.replaceChildren(
+        el('strong', '', `Đã tiếp nhận ticket: ${res.ticketCode}`),
+        el('div', '', `Token tra cứu: ${res.requesterToken}`),
+        link,
+      );
+      toast(`Đã tạo ticket ${res.ticketCode}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById('track-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    loadPublicTrack(form.ticketCode.value.trim(), form.token.value.trim());
+  });
+
+  document.getElementById('agent-status-filter').addEventListener('change', loadAgentQueue);
+  document.getElementById('agent-search').addEventListener('input', () => {
+    clearTimeout(bindEvents.qTimer);
+    bindEvents.qTimer = setTimeout(loadAgentQueue, 200);
+  });
+  document.getElementById('logout-btn').addEventListener('click', async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    window.location.reload();
+  });
+}
+
+(async function init() {
+  bindEvents();
+  try {
+    const info = await api('/api/public/info');
+    if (info.portalTitle) document.getElementById('portal-title').textContent = info.portalTitle;
+    if (info.workspaceSlug) document.getElementById('workspace-badge').textContent = `desk-${info.workspaceSlug}.cybersma.org`;
+  } catch { /* ignore when not yet provisioned */ }
+
+  try {
+    state.me = await api('/api/auth/me');
+  } catch {
+    state.me = { authenticated: false };
+  }
+  if (state.me?.authenticated) {
+    document.getElementById('sso-login-btn').hidden = true;
+    document.getElementById('agent-user').hidden = false;
+    document.getElementById('agent-name').textContent = state.me.name || state.me.email;
+    document.getElementById('agent-tab').hidden = false;
+    switchMode('agent');
+    return;
+  }
+
+  const hash = window.location.hash || '';
+  if (hash.startsWith('#track=')) {
+    const params = new URLSearchParams(hash.slice(1));
+    const code = params.get('track') || '';
+    const token = params.get('token') || '';
+    if (code && token) {
+      switchMode('track');
+      const form = document.getElementById('track-form');
+      form.ticketCode.value = code;
+      form.token.value = token;
+      await loadPublicTrack(code, token);
+    }
+  }
+})();
