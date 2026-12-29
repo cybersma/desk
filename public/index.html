@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CyberSMA Desk — IT Service Desk &amp; Helpdesk</title>
-  <link rel="stylesheet" href="app.css?v=2">
+  <link rel="stylesheet" href="app.css?v=3">
 </head>
 <body>
   <header class="topbar">
@@ -17,10 +17,15 @@
     </div>
     <nav class="top-nav">
       <button type="button" class="tab-btn is-active" data-mode="submit">Gửi yêu cầu</button>
-      <button type="button" class="tab-btn" data-mode="track">Tra cứu ticket</button>
+      <button type="button" class="tab-btn" data-mode="mine" id="mine-tab" hidden>Ticket của tôi</button>
+      <button type="button" class="tab-btn" data-mode="track">Tra cứu mã cũ</button>
       <button type="button" class="tab-btn" data-mode="agent" id="agent-tab" hidden>Hàng đợi Agent</button>
     </nav>
     <div class="top-auth">
+      <div id="employee-user" class="agent-user" hidden>
+        <span id="employee-name" class="badge ok">Nhân viên</span>
+        <button type="button" class="btn-ghost btn-sm" id="employee-logout-btn">Đăng xuất</button>
+      </div>
       <a class="btn-ghost btn-sm" id="sso-login-btn" href="/__desk_access">Đăng nhập IT Agent</a>
       <div id="agent-user" class="agent-user" hidden>
         <span id="agent-name">Agent</span>
@@ -30,49 +35,91 @@
   </header>
 
   <main class="container">
-    <!-- Public Submit Form -->
+    <!-- Public Submit Form (Protected by Internal Employee Email OTP) -->
     <section id="view-submit" class="card narrow">
       <h1>Gửi yêu cầu hỗ trợ IT</h1>
-      <p class="muted">Không cần tài khoản IT. Nhận mã theo dõi ticket và đánh giá CSAT ngay sau khi xử lý.</p>
-      <form id="submit-form" class="form-stack">
-        <div class="grid-2">
-          <label>Họ và tên *<input name="requesterName" required maxlength="120" placeholder="Nguyễn Văn A"></label>
-          <label>Email công ty *<input name="requesterEmail" type="email" required maxlength="160" placeholder="a.nguyen@company.com"></label>
+
+      <!-- Employee OTP Login Gate -->
+      <div id="otp-gate">
+        <p class="muted">Cổng nội bộ dành riêng cho nhân viên có hồ sơ trên IT Asset. Nhập email công ty để nhận mã OTP 6 số.</p>
+        <div id="otp-mail-warning" class="warn-box" hidden>
+          Hệ thống gửi email OTP (Microsoft Graph API) chưa được cấu hình. Vui lòng liên hệ quản trị viên CyberSMA.
         </div>
-        <label>Tiêu đề yêu cầu *<input name="title" id="ticket-title-input" required maxlength="200" placeholder="Vd: Không kết nối được VPN / Lỗi màn hình nhấp nháy"></label>
-        <div id="docs-suggest-box" class="suggest-box" hidden>
-          <strong>Gợi ý từ CyberSMA Docs (tự xử lý nhanh):</strong>
-          <div id="docs-suggest-list" class="suggest-list"></div>
-        </div>
-        <div class="grid-2">
-          <label>Danh mục
-            <select name="category">
-              <option value="support">Hỗ trợ chung</option>
-              <option value="hardware">Phần cứng / Thiết bị</option>
-              <option value="software">Phần mềm / License</option>
-              <option value="network">Mạng / Wi-Fi / VPN</option>
-              <option value="access">Tài khoản / Cấp quyền</option>
-              <option value="other">Khác</option>
-            </select>
+
+        <form id="otp-request-form" class="form-stack">
+          <label>Email công ty *
+            <input name="email" id="otp-email-input" type="email" required maxlength="160" placeholder="ten.nhanvien@company.com">
           </label>
-          <label>Mức độ ưu tiên
-            <select name="priority">
-              <option value="medium">Trung bình (SLA 24h)</option>
-              <option value="low">Thấp (SLA 48h)</option>
-              <option value="high">Cao (SLA 8h)</option>
-              <option value="urgent">Khẩn cấp (SLA 4h)</option>
-            </select>
+          <button type="submit" class="btn-primary" id="otp-request-btn">Gửi mã OTP</button>
+        </form>
+
+        <form id="otp-verify-form" class="form-stack" hidden>
+          <div class="info-box" id="otp-sent-info">Đã gửi mã OTP gồm 6 chữ số tới email của bạn.</div>
+          <label>Mã OTP (6 chữ số) *
+            <input name="code" id="otp-code-input" class="otp-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" autocomplete="one-time-code">
           </label>
-        </div>
-        <label>Mô tả chi tiết<textarea name="description" rows="5" maxlength="4000" placeholder="Mô tả tình trạng, mã máy (nếu có), thời điểm xảy ra..."></textarea></label>
-        <button type="submit" class="btn-primary">Gửi yêu cầu</button>
-      </form>
-      <div id="submit-result" class="success-box" hidden></div>
+          <div class="inline-row">
+            <button type="submit" class="btn-primary" id="otp-verify-btn">Xác nhận đăng nhập</button>
+            <button type="button" class="btn-ghost" id="otp-resend-btn">Gửi lại mã</button>
+            <button type="button" class="btn-ghost" id="otp-change-email-btn">Đổi email</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Verified Employee Ticket Form -->
+      <div id="submit-verified" hidden>
+        <div class="employee-profile-card" id="employee-profile-card"></div>
+        <form id="submit-form" class="form-stack">
+          <label>Tiêu đề yêu cầu *<input name="title" id="ticket-title-input" required maxlength="200" placeholder="Vd: Không kết nối được VPN / Lỗi màn hình nhấp nháy"></label>
+          <div id="docs-suggest-box" class="suggest-box" hidden>
+            <strong>Gợi ý từ CyberSMA Docs (tự xử lý nhanh):</strong>
+            <div id="docs-suggest-list" class="suggest-list"></div>
+          </div>
+          <div class="grid-2">
+            <label>Danh mục
+              <select name="category">
+                <option value="support">Hỗ trợ chung</option>
+                <option value="hardware">Phần cứng / Thiết bị</option>
+                <option value="software">Phần mềm / License</option>
+                <option value="network">Mạng / Wi-Fi / VPN</option>
+                <option value="access">Tài khoản / Cấp quyền</option>
+                <option value="other">Khác</option>
+              </select>
+            </label>
+            <label>Mức độ ưu tiên
+              <select name="priority">
+                <option value="medium">Trung bình (SLA 24h)</option>
+                <option value="low">Thấp (SLA 48h)</option>
+                <option value="high">Cao (SLA 8h)</option>
+                <option value="urgent">Khẩn cấp (SLA 4h)</option>
+              </select>
+            </label>
+          </div>
+          <label>Mô tả chi tiết<textarea name="description" rows="5" maxlength="4000" placeholder="Mô tả tình trạng, mã máy (nếu có), thời điểm xảy ra..."></textarea></label>
+          <button type="submit" class="btn-primary">Gửi yêu cầu</button>
+        </form>
+        <div id="submit-result" class="success-box" hidden></div>
+      </div>
     </section>
 
-    <!-- Public Track View -->
+    <!-- Employee My Tickets View (Logged in via OTP — no tracking token required) -->
+    <section id="view-mine" hidden>
+      <div class="agent-layout">
+        <div class="card">
+          <h2>Ticket của tôi</h2>
+          <p class="muted" id="mine-subtitle">Danh sách yêu cầu gửi từ email đã xác thực.</p>
+          <div id="mine-ticket-list" class="ticket-list"></div>
+        </div>
+        <div class="card" id="mine-detail">
+          <p class="muted">Chọn một ticket bên trái để xem tiến độ, trao đổi với IT và đánh giá CSAT.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Legacy Track View (Backwards-compatible token link) -->
     <section id="view-track" class="card narrow" hidden>
       <h1>Tra cứu tiến độ ticket</h1>
+      <p class="muted">Dành cho link tra cứu cũ có kèm token. Nếu bạn đã đăng nhập bằng OTP, hãy mở mục <strong>Ticket của tôi</strong>.</p>
       <form id="track-form" class="inline-row">
         <input name="ticketCode" placeholder="Mã ticket (vd: DSK-2026-0001)" required>
         <input name="token" placeholder="Token tra cứu" required>
@@ -108,6 +155,6 @@
   </main>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="app.js?v=3" defer></script>
+  <script src="app.js?v=4" defer></script>
 </body>
 </html>

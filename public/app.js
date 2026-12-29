@@ -1,4 +1,16 @@
-const state = { me: null, mode: 'submit', tickets: [], selectedId: null };
+const state = {
+  me: null,
+  employee: null,
+  mailConfigured: true,
+  otpEmail: '',
+  otpCooldownTimer: null,
+  otpCooldownLeft: 0,
+  mode: 'submit',
+  tickets: [],
+  myTickets: [],
+  selectedId: null,
+  selectedMineCode: null,
+};
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -36,9 +48,11 @@ function switchMode(mode) {
   state.mode = mode;
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('is-active', b.dataset.mode === mode));
   document.getElementById('view-submit').hidden = mode !== 'submit';
+  document.getElementById('view-mine').hidden = mode !== 'mine';
   document.getElementById('view-track').hidden = mode !== 'track';
   document.getElementById('view-agent').hidden = mode !== 'agent';
   if (mode === 'agent') loadAgentQueue();
+  if (mode === 'mine') loadMyTickets();
 }
 
 function slaBadge(ticket) {
@@ -46,6 +60,178 @@ function slaBadge(ticket) {
   if (ticket.resolutionBreached || ticket.firstResponseBreached) return el('span', 'badge breach', 'Quá hạn SLA');
   const minsLeft = Math.max(0, Math.round((ticket.resolutionDueAt - Math.floor(Date.now() / 1000)) / 60));
   return el('span', minsLeft < 120 ? 'badge warn' : 'badge ok', `SLA còn ${minsLeft >= 60 ? `${Math.round(minsLeft / 60)}h` : `${minsLeft}p`}`);
+}
+
+function renderEmployeeAuthState() {
+  const emp = state.employee;
+  const gate = document.getElementById('otp-gate');
+  const formWrap = document.getElementById('submit-verified');
+  const mineTab = document.getElementById('mine-tab');
+  const empUser = document.getElementById('employee-user');
+  const empName = document.getElementById('employee-name');
+  const warnBox = document.getElementById('otp-mail-warning');
+  const profileCard = document.getElementById('employee-profile-card');
+
+  warnBox.hidden = Boolean(state.mailConfigured);
+
+  if (emp) {
+    gate.hidden = true;
+    formWrap.hidden = false;
+    mineTab.hidden = false;
+    empUser.hidden = false;
+    empName.textContent = emp.department ? `${emp.fullName} · ${emp.department}` : emp.fullName;
+    const infoLeft = el('div');
+    infoLeft.append(
+      el('strong', '', `${emp.fullName}${emp.employeeId ? ` (${emp.employeeId})` : ''}`),
+      el('div', 'muted', `${emp.email}${emp.department ? ` · ${emp.department}` : ''}${emp.jobTitle ? ` · ${emp.jobTitle}` : ''}`),
+    );
+    infoLeft.lastChild.style.margin = '2px 0 0';
+    profileCard.replaceChildren(infoLeft, el('span', 'badge ok', 'Đã xác thực IT Asset'));
+  } else {
+    gate.hidden = false;
+    formWrap.hidden = true;
+    mineTab.hidden = true;
+    empUser.hidden = true;
+  }
+}
+
+function startOtpCooldown(seconds = 60) {
+  clearInterval(state.otpCooldownTimer);
+  state.otpCooldownLeft = Math.max(0, Number(seconds || 0));
+  const btn = document.getElementById('otp-resend-btn');
+  const paint = () => {
+    if (state.otpCooldownLeft > 0) {
+      btn.disabled = true;
+      btn.textContent = `Gửi lại (${state.otpCooldownLeft}s)`;
+    } else {
+      btn.disabled = false;
+      btn.textContent = 'Gửi lại mã';
+      clearInterval(state.otpCooldownTimer);
+    }
+  };
+  paint();
+  if (state.otpCooldownLeft > 0) {
+    state.otpCooldownTimer = setInterval(() => {
+      state.otpCooldownLeft -= 1;
+      paint();
+    }, 1000);
+  }
+}
+
+function renderTicketConversation(host, ticket, comments, { token = '', onReload }) {
+  const nodes = [
+    el('h2', '', `${ticket.ticketCode} — ${ticket.title}`),
+    el('div', 'badges'),
+    el('p', 'muted', `Trạng thái: ${ticket.status} · Ưu tiên: ${ticket.priority}`),
+  ];
+  nodes[1].append(slaBadge(ticket));
+  if (ticket.itAssetTicketCode) nodes[1].append(el('span', 'badge info', `IT Asset: ${ticket.itAssetTicketCode}`));
+  if (ticket.csatScore) nodes[1].append(el('span', 'badge ok', `CSAT: ${ticket.csatScore}/5 ★`));
+  if (ticket.description) nodes.push(el('p', '', ticket.description));
+
+  const stack = el('div', 'comment-stack');
+  for (const c of comments) {
+    const box = el('div', 'comment');
+    box.append(el('div', 'comment-meta', `${c.authorName} · ${formatDate(c.createdAt)}`), el('div', '', c.body));
+    stack.append(box);
+  }
+  if (!comments.length) stack.append(el('p', 'muted', 'Chưa có phản hồi nào.'));
+  nodes.push(el('h3', '', 'Trao đổi'), stack);
+
+  if (ticket.status === 'closed') {
+    nodes.push(el('p', 'muted', 'Ticket đã đóng. Nếu phát sinh lỗi mới, vui lòng tạo yêu cầu hỗ trợ mới.'));
+  } else {
+    const replyForm = el('form', 'form-stack');
+    const ta = el('textarea');
+    ta.rows = 3;
+    ta.placeholder = 'Phản hồi thêm cho đội IT...';
+    ta.required = true;
+    const btn = el('button', 'btn-primary btn-sm', 'Gửi phản hồi');
+    btn.type = 'submit';
+    replyForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api(`/api/public/tickets/${encodeURIComponent(ticket.ticketCode)}/comments`, {
+          method: 'POST',
+          body: JSON.stringify({ ...(token ? { token } : {}), body: ta.value }),
+        });
+        toast('Đã gửi phản hồi.');
+        await onReload();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    replyForm.append(ta, btn);
+    nodes.push(replyForm);
+  }
+
+  if (['resolved', 'closed'].includes(ticket.status)) {
+    const csatBox = el('div', 'csat-row');
+    csatBox.append(el('strong', '', ticket.csatScore ? `Đánh giá của bạn: ${ticket.csatScore}/5 ★` : 'Đánh giá hỗ trợ:'));
+    if (!ticket.csatScore) {
+      [1, 2, 3, 4, 5].forEach(score => {
+        const sbtn = el('button', 'btn-ghost btn-sm', `${score} ★`);
+        sbtn.type = 'button';
+        sbtn.addEventListener('click', async () => {
+          try {
+            await api(`/api/public/tickets/${encodeURIComponent(ticket.ticketCode)}/csat`, {
+              method: 'POST',
+              body: JSON.stringify({ ...(token ? { token } : {}), score }),
+            });
+            toast('Cảm ơn bạn đã đánh giá!');
+            await onReload();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+        csatBox.append(sbtn);
+      });
+    }
+    nodes.push(csatBox);
+  }
+  host.replaceChildren(...nodes);
+}
+
+async function loadMyTickets() {
+  if (!state.employee) return;
+  try {
+    const data = await api('/api/public/my-tickets');
+    state.myTickets = data.tickets || [];
+    const subtitle = document.getElementById('mine-subtitle');
+    subtitle.textContent = `${state.myTickets.length} yêu cầu từ ${state.employee.email}`;
+    const list = document.getElementById('mine-ticket-list');
+    if (!state.myTickets.length) {
+      list.replaceChildren(el('p', 'muted', 'Bạn chưa gửi yêu cầu nào.'));
+      return;
+    }
+    list.replaceChildren(...state.myTickets.map(t => {
+      const row = el('button', `ticket-row${state.selectedMineCode === t.ticketCode ? ' is-active' : ''}`);
+      row.type = 'button';
+      const top = el('div', 'badges');
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
+      row.append(top, el('strong', '', t.title), el('small', '', `${t.status} · ${formatDate(t.createdAt)}`));
+      row.addEventListener('click', () => openMyTicket(t.ticketCode));
+      return row;
+    }));
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function openMyTicket(ticketCode) {
+  state.selectedMineCode = ticketCode;
+  try {
+    const { ticket, comments } = await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}`);
+    const host = document.getElementById('mine-detail');
+    renderTicketConversation(host, ticket, comments, {
+      onReload: async () => {
+        await loadMyTickets();
+        await openMyTicket(ticketCode);
+      },
+    });
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 async function loadAgentQueue() {
@@ -158,7 +344,7 @@ async function openAgentTicket(id) {
       nodes.push(bar);
     }
 
-    // IT Asset Context Box (Pha 2)
+    // IT Asset Context Box
     const itBox = el('div', 'it-context-box');
     itBox.append(el('strong', '', 'Thiết bị & License từ IT Asset:'));
     if (itAssetContext?.available && itAssetContext.employees?.length) {
@@ -270,76 +456,89 @@ async function loadPublicTrack(ticketCode, token) {
     const { ticket, comments } = await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}?token=${encodeURIComponent(token)}`);
     const host = document.getElementById('track-detail');
     host.hidden = false;
-    const nodes = [
-      el('h2', '', `${ticket.ticketCode} — ${ticket.title}`),
-      el('div', 'badges'),
-      el('p', 'muted', `Trạng thái: ${ticket.status} · Ưu tiên: ${ticket.priority}`),
-    ];
-    nodes[1].append(slaBadge(ticket));
-    if (ticket.description) nodes.push(el('p', '', ticket.description));
-    const stack = el('div', 'comment-stack');
-    for (const c of comments) {
-      const box = el('div', 'comment');
-      box.append(el('div', 'comment-meta', `${c.authorName} · ${formatDate(c.createdAt)}`), el('div', '', c.body));
-      stack.append(box);
-    }
-    nodes.push(el('h3', '', 'Trao đổi'), stack);
-
-    if (ticket.status === 'closed') {
-      nodes.push(el('p', 'muted', 'Ticket đã đóng. Nếu phát sinh lỗi mới, vui lòng tạo yêu cầu hỗ trợ mới.'));
-    } else {
-      const replyForm = el('form', 'form-stack');
-      const ta = el('textarea');
-      ta.rows = 3;
-      ta.placeholder = 'Phản hồi thêm cho đội IT...';
-      ta.required = true;
-      const btn = el('button', 'btn-primary btn-sm', 'Gửi phản hồi');
-      btn.type = 'submit';
-      replyForm.addEventListener('submit', async e => {
-        e.preventDefault();
-        try {
-          await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/comments`, {
-            method: 'POST',
-            body: JSON.stringify({ token, body: ta.value }),
-          });
-          toast('Đã gửi phản hồi.');
-          await loadPublicTrack(ticketCode, token);
-        } catch (err) {
-          toast(err.message);
-        }
-      });
-      replyForm.append(ta, btn);
-      nodes.push(replyForm);
-    }
-
-    if (['resolved', 'closed'].includes(ticket.status)) {
-      const csatBox = el('div', 'csat-row');
-      csatBox.append(el('strong', '', ticket.csatScore ? `Đánh giá của bạn: ${ticket.csatScore}/5 ★` : 'Đánh giá hỗ trợ:'));
-      if (!ticket.csatScore) {
-        [1, 2, 3, 4, 5].forEach(score => {
-          const sbtn = el('button', 'btn-ghost btn-sm', `${score} ★`);
-          sbtn.type = 'button';
-          sbtn.addEventListener('click', async () => {
-            await api(`/api/public/tickets/${encodeURIComponent(ticketCode)}/csat`, {
-              method: 'POST',
-              body: JSON.stringify({ token, score }),
-            });
-            toast('Cảm ơn bạn đã đánh giá!');
-            await loadPublicTrack(ticketCode, token);
-          });
-          csatBox.append(sbtn);
-        });
-      }
-      nodes.push(csatBox);
-    }
-    host.replaceChildren(...nodes);
+    renderTicketConversation(host, ticket, comments, {
+      token,
+      onReload: () => loadPublicTrack(ticketCode, token),
+    });
   } catch (err) {
     toast(err.message);
   }
 }
 
+async function doRequestOtp(email) {
+  const btn = document.getElementById('otp-request-btn');
+  const resendBtn = document.getElementById('otp-resend-btn');
+  btn.disabled = true;
+  resendBtn.disabled = true;
+  try {
+    const res = await api('/api/public/auth/otp/request', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+    state.otpEmail = email;
+    document.getElementById('otp-request-form').hidden = true;
+    document.getElementById('otp-verify-form').hidden = false;
+    document.getElementById('otp-sent-info').textContent = `Đã gửi mã OTP 6 số tới ${res.email || email}. Hiệu lực ${Math.round((res.expiresInSeconds || 600) / 60)} phút.`;
+    document.getElementById('otp-code-input').value = '';
+    document.getElementById('otp-code-input').focus();
+    startOtpCooldown(res.cooldownSeconds || 60);
+    toast('Đã gửi mã OTP vào email công ty.');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    if (state.otpCooldownLeft <= 0) resendBtn.disabled = false;
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => switchMode(btn.dataset.mode)));
+
+  document.getElementById('otp-request-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const email = document.getElementById('otp-email-input').value.trim().toLowerCase();
+    if (email) doRequestOtp(email);
+  });
+  document.getElementById('otp-resend-btn').addEventListener('click', () => {
+    if (state.otpEmail && state.otpCooldownLeft <= 0) doRequestOtp(state.otpEmail);
+  });
+  document.getElementById('otp-change-email-btn').addEventListener('click', () => {
+    clearInterval(state.otpCooldownTimer);
+    state.otpCooldownLeft = 0;
+    document.getElementById('otp-verify-form').hidden = true;
+    document.getElementById('otp-request-form').hidden = false;
+    document.getElementById('otp-email-input').focus();
+  });
+  document.getElementById('otp-verify-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const code = document.getElementById('otp-code-input').value.trim();
+    const btn = document.getElementById('otp-verify-btn');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/public/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email: state.otpEmail, code }),
+      });
+      state.employee = res.employee;
+      clearInterval(state.otpCooldownTimer);
+      renderEmployeeAuthState();
+      toast(`Xin chào ${res.employee.fullName}!`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('employee-logout-btn').addEventListener('click', async () => {
+    await fetch('/api/public/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    state.employee = null;
+    state.myTickets = [];
+    state.selectedMineCode = null;
+    document.getElementById('otp-verify-form').hidden = true;
+    document.getElementById('otp-request-form').hidden = false;
+    renderEmployeeAuthState();
+    switchMode('submit');
+  });
 
   let suggestTimer;
   document.getElementById('ticket-title-input').addEventListener('input', event => {
@@ -378,8 +577,6 @@ function bindEvents() {
       const res = await api('/api/public/tickets', {
         method: 'POST',
         body: JSON.stringify({
-          requesterName: form.requesterName.value,
-          requesterEmail: form.requesterEmail.value,
           title: form.title.value,
           category: form.category.value,
           priority: form.priority.value,
@@ -390,12 +587,18 @@ function bindEvents() {
       document.getElementById('docs-suggest-box').hidden = true;
       const box = document.getElementById('submit-result');
       box.hidden = false;
-      const link = el('a', '', 'Mở link theo dõi ticket ↗');
-      link.href = res.trackingUrl;
+      const openMine = el('button', 'btn-ghost btn-sm', 'Mở Ticket của tôi');
+      openMine.type = 'button';
+      openMine.style.marginTop = '8px';
+      openMine.addEventListener('click', () => {
+        state.selectedMineCode = res.ticketCode;
+        switchMode('mine');
+        openMyTicket(res.ticketCode);
+      });
       box.replaceChildren(
         el('strong', '', `Đã tiếp nhận ticket: ${res.ticketCode}`),
-        el('div', '', `Token tra cứu: ${res.requesterToken}`),
-        link,
+        el('div', 'muted', 'Bạn có thể theo dõi, nhắn tin và đánh giá CSAT ngay trong mục Ticket của tôi.'),
+        openMine,
       );
       toast(`Đã tạo ticket ${res.ticketCode}`);
     } catch (err) {
@@ -426,7 +629,16 @@ function bindEvents() {
     const info = await api('/api/public/info');
     if (info.portalTitle) document.getElementById('portal-title').textContent = info.portalTitle;
     if (info.workspaceSlug) document.getElementById('workspace-badge').textContent = `desk-${info.workspaceSlug}.cybersma.org`;
+    state.mailConfigured = info.mailConfigured !== false;
   } catch { /* ignore when not yet provisioned */ }
+
+  try {
+    const empMe = await api('/api/public/auth/me');
+    state.employee = empMe?.authenticated ? empMe.employee : null;
+  } catch {
+    state.employee = null;
+  }
+  renderEmployeeAuthState();
 
   try {
     state.me = await api('/api/auth/me');

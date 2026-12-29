@@ -10,6 +10,13 @@ import {
   verifyPlatformSsoToken,
 } from './auth.js';
 import { clearSessionCookie, randomToken, safeEqual } from './crypto.js';
+import {
+  clearEmployeeSessionResponse,
+  getEmployeeSession,
+  publicEmployeeProfile,
+  requestEmployeeOtp,
+  verifyEmployeeOtp,
+} from './employee-auth.js';
 import { escalateTicketToItAsset, lookupItAssetDirectory, searchDocsSuggestions } from './integrations.js';
 import {
   destroyWorkspaceData,
@@ -18,6 +25,7 @@ import {
   restoreWorkspaceSnapshot,
   setWorkspaceLifecycle,
 } from './lifecycle.js';
+import { isMailerConfigured } from './mailer.js';
 import { sharedDeskUsage } from './usage.js';
 
 const DEFAULT_SLA_MINS = {
@@ -27,12 +35,13 @@ const DEFAULT_SLA_MINS = {
   low: { firstResponse: 480, resolution: 2880 },
 };
 
-function json(body, status = 200) {
+function json(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      ...extraHeaders,
     },
   });
 }
@@ -280,12 +289,61 @@ export async function handleRequest(request, env, ctx) {
     });
   }
 
-  // --- Public Self-Service Portal ---
+  // --- Public Self-Service Portal (Employee OTP + IT Asset Verification) ---
   if (path === '/api/public/info' && request.method === 'GET') {
     const ws = await resolvePublicWorkspace(request, env);
     if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
     if (ws.lifecycle !== 'active') return json({ error: `Desk đang ở trạng thái ${ws.lifecycle}.` }, 503);
-    return json({ portalTitle: ws.portalTitle, workspaceSlug: ws.workspaceSlug });
+    return json({
+      portalTitle: ws.portalTitle,
+      workspaceSlug: ws.workspaceSlug,
+      authMode: 'employee_otp',
+      mailConfigured: isMailerConfigured(env),
+    });
+  }
+  if (path === '/api/public/auth/me' && request.method === 'GET') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws) return json({ authenticated: false, employee: null });
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
+    return json(publicEmployeeProfile(empSession));
+  }
+  if (path === '/api/public/auth/otp/request' && request.method === 'POST') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
+    if (ws.lifecycle !== 'active') return json({ error: `Desk đang ở trạng thái ${ws.lifecycle}.` }, 503);
+    const body = await readJson(request);
+    const result = await requestEmployeeOtp(env, ws, body.email);
+    const { status, ...payload } = result;
+    if (result.ok) trackUsage(ctx, env, ws.workspaceId, startMs, 2, 2);
+    return json(payload, status);
+  }
+  if (path === '/api/public/auth/otp/verify' && request.method === 'POST') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
+    if (ws.lifecycle !== 'active') return json({ error: `Desk đang ở trạng thái ${ws.lifecycle}.` }, 503);
+    const body = await readJson(request);
+    const result = await verifyEmployeeOtp(env, ws, body.email, body.code);
+    if (!result.ok) {
+      const { status, ...payload } = result;
+      return json(payload, status);
+    }
+    trackUsage(ctx, env, ws.workspaceId, startMs, 2, 1);
+    return json({ ok: true, employee: result.employee }, 200, { 'set-cookie': result.setCookie });
+  }
+  if (path === '/api/public/auth/logout' && request.method === 'POST') {
+    return clearEmployeeSessionResponse();
+  }
+  if (path === '/api/public/my-tickets' && request.method === 'GET') {
+    const ws = await resolvePublicWorkspace(request, env);
+    if (!ws || ws.lifecycle !== 'active') return json({ error: 'Không tìm thấy Desk.' }, 404);
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
+    if (!empSession) return json({ error: 'Vui lòng đăng nhập bằng OTP email công ty.' }, 401);
+    await autoCloseResolvedTickets(env.DB, ws.workspaceId, env);
+    const res = await env.DB.prepare(
+      'SELECT * FROM desk_tickets WHERE workspace_id = ? AND lower(requester_email) = lower(?) ORDER BY created_at DESC LIMIT 100',
+    ).bind(ws.workspaceId, empSession.email).all();
+    trackUsage(ctx, env, ws.workspaceId, startMs, 5, 0);
+    return json({ tickets: (res?.results || []).map(row => mapDeskTicket(row)) });
   }
   if (path === '/api/public/docs-suggest' && request.method === 'GET') {
     const ws = await resolvePublicWorkspace(request, env);
@@ -299,13 +357,20 @@ export async function handleRequest(request, env, ctx) {
     const ws = await resolvePublicWorkspace(request, env);
     if (!ws) return json({ error: 'Desk của workspace chưa được kích hoạt.' }, 404);
     if (ws.lifecycle !== 'active') return json({ error: `Desk đang tạm dừng (${ws.lifecycle}).` }, 503);
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
+    if (!empSession) {
+      return json({
+        error: 'Vui lòng xác thực email công ty bằng mã OTP trước khi gửi yêu cầu.',
+        errorCode: 'EMPLOYEE_AUTH_REQUIRED',
+      }, 401);
+    }
     const body = await readJson(request);
     const title = String(body.title || '').trim().slice(0, 200);
     const description = String(body.description || '').trim().slice(0, 4000);
-    const requesterName = String(body.requesterName || '').trim().slice(0, 120);
-    const requesterEmail = String(body.requesterEmail || '').trim().toLowerCase().slice(0, 160);
-    if (!title || !requesterName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requesterEmail)) {
-      return json({ error: 'Vui lòng nhập đầy đủ họ tên, email hợp lệ và tiêu đề yêu cầu.' }, 400);
+    const requesterName = String(empSession.fullName || empSession.email).trim().slice(0, 120);
+    const requesterEmail = String(empSession.email || '').trim().toLowerCase().slice(0, 160);
+    if (!title) {
+      return json({ error: 'Vui lòng nhập tiêu đề yêu cầu.' }, 400);
     }
     const priority = ['low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : 'medium';
     const category = ['hardware', 'software', 'access', 'network', 'support', 'other'].includes(body.category) ? body.category : 'support';
@@ -341,11 +406,14 @@ export async function handleRequest(request, env, ctx) {
     if (!ws || ws.lifecycle !== 'active') return json({ error: 'Không tìm thấy Desk.' }, 404);
     const ticketCode = decodeURIComponent(trackMatch[1]).toUpperCase();
     const token = String(url.searchParams.get('token') || '');
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
     const row = await env.DB.prepare(
       'SELECT * FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
     ).bind(ws.workspaceId, ticketCode).first();
-    if (!row || !safeEqual(token, row.requester_token)) {
-      return json({ error: 'Mã ticket hoặc token tra cứu không hợp lệ.' }, 404);
+    const ownsBySession = Boolean(row && empSession && String(row.requester_email || '').toLowerCase() === empSession.email);
+    const ownsByToken = Boolean(row && token && safeEqual(token, row.requester_token));
+    if (!ownsBySession && !ownsByToken) {
+      return json({ error: 'Mã ticket hoặc quyền truy cập không hợp lệ.' }, 404);
     }
     const autoClosed = await autoCloseResolvedTickets(env.DB, ws.workspaceId, env);
     const freshRow = autoClosed > 0
@@ -363,13 +431,16 @@ export async function handleRequest(request, env, ctx) {
     const ticketCode = decodeURIComponent(trackReplyMatch[1]).toUpperCase();
     const body = await readJson(request);
     const token = String(body.token || '');
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
     const message = String(body.body || '').trim().slice(0, 4000);
     if (!message) return json({ error: 'Nội dung phản hồi trống.' }, 400);
     const row = await env.DB.prepare(
       'SELECT id, status, requester_name, requester_email, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
     ).bind(ws.workspaceId, ticketCode).first();
-    if (!row || !safeEqual(token, row.requester_token)) {
-      return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
+    const ownsBySession = Boolean(row && empSession && String(row.requester_email || '').toLowerCase() === empSession.email);
+    const ownsByToken = Boolean(row && token && safeEqual(token, row.requester_token));
+    if (!ownsBySession && !ownsByToken) {
+      return json({ error: 'Mã ticket hoặc quyền truy cập không hợp lệ.' }, 404);
     }
     if (row.status === 'closed') {
       return json({ error: 'Ticket đã đóng. Vui lòng tạo yêu cầu mới nếu cần hỗ trợ thêm.' }, 409);
@@ -393,13 +464,16 @@ export async function handleRequest(request, env, ctx) {
     const ticketCode = decodeURIComponent(csatMatch[1]).toUpperCase();
     const body = await readJson(request);
     const token = String(body.token || '');
+    const empSession = await getEmployeeSession(request, env, ws.workspaceId);
     const score = Math.round(Number(body.score || 0));
     if (score < 1 || score > 5) return json({ error: 'Điểm đánh giá phải từ 1 đến 5 sao.' }, 400);
     const row = await env.DB.prepare(
-      'SELECT id, status, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
+      'SELECT id, status, requester_email, requester_token FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1',
     ).bind(ws.workspaceId, ticketCode).first();
-    if (!row || !safeEqual(token, row.requester_token)) {
-      return json({ error: 'Mã ticket hoặc token không hợp lệ.' }, 404);
+    const ownsBySession = Boolean(row && empSession && String(row.requester_email || '').toLowerCase() === empSession.email);
+    const ownsByToken = Boolean(row && token && safeEqual(token, row.requester_token));
+    if (!ownsBySession && !ownsByToken) {
+      return json({ error: 'Mã ticket hoặc quyền truy cập không hợp lệ.' }, 404);
     }
     const nextStatus = row.status === 'resolved' ? 'closed' : (row.status || 'closed');
     await env.DB.prepare(

@@ -11,6 +11,10 @@ export const PRODUCT_TABLES = [
   'desk_comments',
 ];
 
+export const DESTROY_ONLY_TABLES = [
+  'desk_otp_codes',
+];
+
 function assertWorkspaceId(workspaceId) {
   const value = String(workspaceId || '').trim();
   if (!value || value.toLowerCase() === 'legacy') {
@@ -88,7 +92,8 @@ export async function exportWorkspaceSnapshot(db, workspaceId) {
 
 export async function destroyWorkspaceData(db, workspaceId) {
   const ws = assertWorkspaceId(workspaceId);
-  const results = await db.batch([...PRODUCT_TABLES].reverse().map(table =>
+  const tablesToWipe = [...DESTROY_ONLY_TABLES, ...[...PRODUCT_TABLES].reverse()];
+  const results = await db.batch(tablesToWipe.map(table =>
     db.prepare(`DELETE FROM ${table} WHERE workspace_id = ?`).bind(ws),
   ));
   const deletedRows = results.reduce((sum, res) => sum + Number(res?.meta?.changes || 0), 0);

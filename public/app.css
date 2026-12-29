@@ -42,7 +42,13 @@ input, select, textarea { padding: 9px 11px; border: 1px solid var(--border); bo
 .btn-info { background: #eff6ff; color: var(--info); border-color: #bfdbfe; }
 .btn-ghost { background: #f1f5fb; color: var(--text); border-color: var(--border); }
 .btn-sm { padding: 6px 10px; font-size: .8rem; }
+.top-auth { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .suggest-box { border: 1px solid #bfdbfe; background: #eff6ff; border-radius: 10px; padding: 10px 12px; font-size: .84rem; }
+.info-box { border: 1px solid #bfdbfe; background: #eff6ff; color: #1e3a8a; border-radius: 10px; padding: 10px 12px; font-size: .86rem; }
+.warn-box { border: 1px solid #fde68a; background: #fffbeb; color: #92400e; border-radius: 10px; padding: 10px 12px; font-size: .86rem; margin-bottom: 12px; }
+.employee-profile-card { border: 1px solid #bbf7d0; background: #f0fdf4; border-radius: 10px; padding: 11px 14px; margin-bottom: 14px; font-size: .86rem; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.employee-profile-card strong { color: var(--success); }
+.otp-code-input { letter-spacing: 6px; font-size: 1.25rem; font-weight: 700; text-align: center; }
 .suggest-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .suggest-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #fff; border: 1px solid #dbeafe; border-radius: 8px; padding: 7px 10px; }
 .suggest-item a { color: var(--info); font-weight: 600; text-decoration: none; }

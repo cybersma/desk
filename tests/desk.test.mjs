@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 
 import { mapWorkspaceRole } from '../src/auth.js';
 import { buildSessionCookie, signSession } from '../src/crypto.js';
+import { requestEmployeeOtp, verifyEmployeeOtp } from '../src/employee-auth.js';
 import { autoCloseResolvedTickets, handleRequest } from '../src/index.js';
 import { destroyWorkspaceData, exportWorkspaceSnapshot, restoreWorkspaceSnapshot, setWorkspaceLifecycle } from '../src/lifecycle.js';
+import { clearGraphTokenCache, sendOtpEmail } from '../src/mailer.js';
 
 function createMemoryD1() {
   const tables = new Map([
@@ -13,6 +15,7 @@ function createMemoryD1() {
     ['desk_sla_policies', []],
     ['desk_tickets', []],
     ['desk_comments', []],
+    ['desk_otp_codes', []],
   ]);
 
   function exec(sql, bindings) {
@@ -42,6 +45,50 @@ function createMemoryD1() {
       else list.push(row);
       return { results: [], meta: { changes: 1 } };
     }
+    if (q.startsWith('SELECT id, created_at FROM desk_otp_codes WHERE workspace_id = ? AND email = ? AND created_at >= ?')) {
+      const rows = tables.get('desk_otp_codes')
+        .filter(r => r.workspace_id === bindings[0] && r.email === bindings[1] && Number(r.created_at) >= Number(bindings[2]))
+        .sort((a, b) => Number(b.created_at) - Number(a.created_at));
+      return { results: rows.map(r => ({ id: r.id, created_at: r.created_at })), meta: { changes: 0 } };
+    }
+    if (q.startsWith('UPDATE desk_otp_codes SET consumed_at = ? WHERE workspace_id = ? AND email = ? AND consumed_at IS NULL')) {
+      let changes = 0;
+      for (const r of tables.get('desk_otp_codes')) {
+        if (r.workspace_id === bindings[1] && r.email === bindings[2] && r.consumed_at === null) {
+          r.consumed_at = bindings[0];
+          changes += 1;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+    if (q.startsWith('INSERT INTO desk_otp_codes')) {
+      tables.get('desk_otp_codes').push({
+        workspace_id: bindings[0], id: bindings[1], email: bindings[2], code_hash: bindings[3],
+        attempts: 0, expires_at: bindings[4], consumed_at: null, created_at: bindings[5],
+      });
+      return { results: [], meta: { changes: 1 } };
+    }
+    if (q.startsWith('SELECT * FROM desk_otp_codes WHERE workspace_id = ? AND email = ? AND consumed_at IS NULL')) {
+      const rows = tables.get('desk_otp_codes')
+        .filter(r => r.workspace_id === bindings[0] && r.email === bindings[1] && r.consumed_at === null)
+        .sort((a, b) => Number(b.created_at) - Number(a.created_at));
+      return { results: rows.length ? [{ ...rows[0] }] : [], meta: { changes: 0 } };
+    }
+    if (q.startsWith('UPDATE desk_otp_codes SET attempts = ?, consumed_at = ? WHERE workspace_id = ? AND id = ?')) {
+      const row = tables.get('desk_otp_codes').find(r => r.workspace_id === bindings[2] && r.id === bindings[3]);
+      if (row) { row.attempts = bindings[0]; row.consumed_at = bindings[1]; }
+      return { results: [], meta: { changes: row ? 1 : 0 } };
+    }
+    if (q.startsWith('UPDATE desk_otp_codes SET attempts = ? WHERE workspace_id = ? AND id = ?')) {
+      const row = tables.get('desk_otp_codes').find(r => r.workspace_id === bindings[1] && r.id === bindings[2]);
+      if (row) row.attempts = bindings[0];
+      return { results: [], meta: { changes: row ? 1 : 0 } };
+    }
+    if (q.startsWith('UPDATE desk_otp_codes SET consumed_at = ? WHERE workspace_id = ? AND id = ?')) {
+      const row = tables.get('desk_otp_codes').find(r => r.workspace_id === bindings[1] && r.id === bindings[2]);
+      if (row) row.consumed_at = bindings[0];
+      return { results: [], meta: { changes: row ? 1 : 0 } };
+    }
     if (q.startsWith('INSERT INTO desk_tickets') && bindings.length === 14) {
       tables.get('desk_tickets').push({
         workspace_id: bindings[0], id: bindings[1], ticket_code: bindings[2],
@@ -53,6 +100,13 @@ function createMemoryD1() {
         created_at: bindings[12], updated_at: bindings[13],
       });
       return { results: [], meta: { changes: 1 } };
+    }
+    if (q.startsWith('SELECT * FROM desk_tickets WHERE workspace_id = ? AND lower(requester_email) = lower(?)')) {
+      const email = String(bindings[1]).toLowerCase();
+      return {
+        results: tables.get('desk_tickets').filter(r => r.workspace_id === bindings[0] && String(r.requester_email || '').toLowerCase() === email).map(r => ({ ...r })),
+        meta: { changes: 0 },
+      };
     }
     if (q.startsWith("SELECT id FROM desk_tickets WHERE workspace_id = ? AND status = 'resolved'")) {
       const cutoff = Number(bindings[1] || 0);
@@ -87,7 +141,7 @@ function createMemoryD1() {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.ticket_code.toUpperCase() === bindings[1]);
       return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
     }
-    if (q.startsWith('SELECT id, status, requester_token FROM desk_tickets')) {
+    if (q.startsWith('SELECT id, status, requester_email, requester_token FROM desk_tickets')) {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.ticket_code.toUpperCase() === bindings[1]);
       return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
     }
@@ -149,6 +203,7 @@ function createMemoryD1() {
   }
 
   return {
+    __tables: tables,
     prepare(sql) {
       let args = [];
       return {
@@ -165,7 +220,7 @@ function createMemoryD1() {
   };
 }
 
-function makeEnv(db) {
+function makeEnv(db, extra = {}) {
   return {
     DB: db,
     ASSETS: { fetch: async () => new Response('desk asset') },
@@ -174,6 +229,10 @@ function makeEnv(db) {
     PLATFORM_SSO_SERVICE_TOKEN: 'desk-token',
     DOCS_SERVICE_TOKEN: 'docs-token',
     IT_ASSET_SERVICE_TOKEN: 'asset-token',
+    M365_TENANT_ID: 'tenant-123',
+    M365_CLIENT_ID: 'client-456',
+    M365_CLIENT_SECRET: 'secret-789',
+    M365_SENDER_EMAIL: 'no-reply@cybersma.org',
     DOCS_SERVICE: {
       async fetch(req) {
         assert.equal(req.headers.get('x-portal-service-token'), 'docs-token');
@@ -188,9 +247,22 @@ function makeEnv(db) {
         assert.equal(req.headers.get('x-portal-service-token'), 'asset-token');
         const url = new URL(req.url);
         if (url.pathname === '/api/integrations/portal/directory') {
+          const q = (url.searchParams.get('q') || '').toLowerCase();
+          const all = [
+            {
+              id: 'u1', employeeId: 'EMP01', username: 'anv', fullName: 'Nguyễn Văn A',
+              email: 'a@company.com', department: 'MKT', jobTitle: 'Marketer', status: 'ACTIVE',
+              laptops: [{ model: 'Dell 5440', serialNumber: 'SN123' }], desktopPcs: [], monitors: [], licenses: [],
+            },
+            {
+              id: 'u2', employeeId: 'EMP02', username: 'old', fullName: 'Nhân viên nghỉ',
+              email: 'inactive@company.com', department: 'HR', jobTitle: 'Staff', status: 'INACTIVE',
+              laptops: [], desktopPcs: [], monitors: [], licenses: [],
+            },
+          ];
           return new Response(JSON.stringify({
             ok: true,
-            employees: [{ fullName: 'Nguyễn Văn A', email: 'a@company.com', department: 'MKT', laptops: [{ model: 'Dell 5440', serialNumber: 'SN123' }], desktopPcs: [], monitors: [], licenses: [] }],
+            employees: all.filter(emp => !q || emp.email.includes(q)),
           }), { status: 200, headers: { 'content-type': 'application/json' } });
         }
         if (url.pathname === '/api/integrations/portal/tickets' && req.method === 'POST') {
@@ -203,25 +275,84 @@ function makeEnv(db) {
         return new Response('not found', { status: 404 });
       },
     },
+    ...extra,
   };
 }
 
-test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escalation, and CSAT', async () => {
-  const env = makeEnv(createMemoryD1());
+test('Desk requires employee OTP, enforces IT Asset ACTIVE status, isolates sessions, and supports my-tickets + Agent flow', async () => {
+  clearGraphTokenCache();
+  const db = createMemoryD1();
+  const env = makeEnv(db);
   await setWorkspaceLifecycle(env.DB, 'ws_mkt', 'resume', 'mkt');
+  const ws = { workspaceId: 'ws_mkt', workspaceSlug: 'mkt', lifecycle: 'active', portalTitle: 'IT Service Desk' };
 
-  // Public Docs suggestion
+  // Public Docs suggestion still works
   const suggest = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/docs-suggest?q=vpn'), env);
   assert.equal(suggest.status, 200);
   assert.equal((await suggest.json()).items[0].title, 'Hướng dẫn sửa VPN');
 
-  // Public submit
-  const created = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/tickets', {
+  // Unauthenticated submit is blocked (internal-only portal)
+  const unauthSubmit = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/tickets', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Should fail without OTP' }),
+  }), env);
+  assert.equal(unauthSubmit.status, 401);
+
+  // Unknown email & INACTIVE employee blocked from requesting OTP
+  const unknownOtp = await requestEmployeeOtp(env, ws, 'outsider@gmail.com');
+  assert.equal(unknownOtp.status, 403);
+  const inactiveOtp = await requestEmployeeOtp(env, ws, 'inactive@company.com');
+  assert.equal(inactiveOtp.status, 403);
+
+  // ACTIVE employee requests OTP via Microsoft Graph API
+  let capturedOtp = '';
+  let graphCalls = [];
+  const mockGraphFetch = async (url, init) => {
+    graphCalls.push(String(url));
+    if (String(url).includes('login.microsoftonline.com')) {
+      return new Response(JSON.stringify({ access_token: 'fake-ms-token', expires_in: 3600 }), { status: 200 });
+    }
+    const payload = JSON.parse(init.body);
+    const match = String(payload.message.subject).match(/\b(\d{6})\b/);
+    capturedOtp = match ? match[1] : '';
+    assert.equal(payload.message.toRecipients[0].emailAddress.address, 'a@company.com');
+    assert.equal(payload.saveToSentItems, true);
+    return new Response(null, { status: 202 });
+  };
+
+  const otpReq = await requestEmployeeOtp(env, ws, 'a@company.com', { fetchImpl: mockGraphFetch, nowSec: 1_800_000_000 });
+  assert.equal(otpReq.ok, true);
+  assert.equal(otpReq.provider, 'm365_graph');
+  assert.match(capturedOtp, /^\d{6}$/);
+  assert.equal(graphCalls.length, 2);
+
+  // Immediate resend hits 60s cooldown
+  const cooldown = await requestEmployeeOtp(env, ws, 'a@company.com', { fetchImpl: mockGraphFetch, nowSec: 1_800_000_010 });
+  assert.equal(cooldown.status, 429);
+
+  // Wrong OTP rejected, valid OTP returns employee session cookie
+  const badVerify = await verifyEmployeeOtp(env, ws, 'a@company.com', '000000' === capturedOtp ? '111111' : '000000', { nowSec: 1_800_000_020 });
+  assert.equal(badVerify.status, 401);
+
+  const okVerify = await verifyEmployeeOtp(env, ws, 'a@company.com', capturedOtp, { nowSec: 1_800_000_030 });
+  assert.equal(okVerify.ok, true);
+  assert.equal(okVerify.employee.employeeId, 'EMP01');
+  const empCookie = okVerify.setCookie.split(';')[0];
+
+  // Employee session CANNOT access Agent endpoints
+  const empTryAgent = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/tickets', {
+    headers: { cookie: empCookie },
+  }), env);
+  assert.equal(empTryAgent.status, 401);
+
+  // Employee submits ticket (spoofed requesterEmail in body is ignored!)
+  const created = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/tickets', {
+    method: 'POST',
+    headers: { cookie: empCookie, 'content-type': 'application/json' },
     body: JSON.stringify({
-      requesterName: 'Nguyễn Văn A',
-      requesterEmail: 'a@company.com',
+      requesterName: 'Spoofed Name',
+      requesterEmail: 'spoof@evil.com',
       title: 'Lỗi VPN không vào được',
       category: 'network',
       priority: 'high',
@@ -231,11 +362,24 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
   const cb = await created.json();
   assert.equal(cb.ticketCode, 'DSK-2026-0001');
 
-  // Public track with valid vs invalid token
+  // Employee reads own tickets & detail WITHOUT tracking token
+  const myTicketsRes = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/my-tickets', {
+    headers: { cookie: empCookie },
+  }), env);
+  assert.equal(myTicketsRes.status, 200);
+  const myList = (await myTicketsRes.json()).tickets;
+  assert.equal(myList.length, 1);
+  assert.equal(myList[0].requesterEmail, 'a@company.com');
+  assert.equal(myList[0].requesterName, 'Nguyễn Văn A');
+
+  const empDetailRes = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}`, {
+    headers: { cookie: empCookie },
+  }), env);
+  assert.equal(empDetailRes.status, 200);
+
+  // Legacy bad token without employee cookie still rejected
   const badTrack = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}?token=wrong`), env);
   assert.equal(badTrack.status, 404);
-  const okTrack = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}?token=${cb.requesterToken}`), env);
-  assert.equal(okTrack.status, 200);
 
   // Agent views ticket with IT Asset device context & escalates
   const agentToken = await signSession({
@@ -258,7 +402,7 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
   assert.equal(escRes.status, 201);
   assert.equal((await escRes.json()).itAssetTicketCode, 'TCK-2026-0099');
 
-  // Resolve ticket -> CSAT auto-closes -> public & public-agent replies return 409, internal note still works
+  // Resolve -> Employee rates CSAT with session (no token!) -> auto-closes -> replies blocked
   await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/tickets/${ticketId}`, {
     method: 'PATCH',
     headers: { cookie, 'content-type': 'application/json' },
@@ -267,16 +411,16 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
 
   const csat = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}/csat`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token: cb.requesterToken, score: 5 }),
+    headers: { cookie: empCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ score: 5 }),
   }), env);
   assert.equal(csat.status, 200);
   assert.equal((await csat.json()).status, 'closed');
 
   const blockedPublicReply = await handleRequest(new Request(`https://desk-mkt.cybersma.org/api/public/tickets/${cb.ticketCode}/comments`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token: cb.requesterToken, body: 'Still talking after close' }),
+    headers: { cookie: empCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ body: 'Still talking after close' }),
   }), env);
   assert.equal(blockedPublicReply.status, 409);
 
@@ -294,13 +438,50 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
   }), env);
   assert.equal(allowedInternalNote.status, 201);
 
-  // Snapshot / destroy / restore
+  // Snapshot skips ephemeral OTP table, destroy wipes both durable + OTP rows
   const snap = await exportWorkspaceSnapshot(env.DB, 'ws_mkt');
   assert.equal(snap.counts.desk_tickets, 1);
+  assert.equal(snap.snapshot.tables.desk_otp_codes, undefined);
+  assert.equal(db.__tables.get('desk_otp_codes').length, 1);
   const wiped = await destroyWorkspaceData(env.DB, 'ws_mkt');
-  assert.ok(wiped.deletedRows >= 1);
+  assert.ok(wiped.deletedRows >= 2);
+  assert.equal(db.__tables.get('desk_otp_codes').length, 0);
   const restored = await restoreWorkspaceSnapshot(env.DB, 'ws_mkt', snap.snapshot);
   assert.equal(restored.restoredCounts.desk_tickets, 1);
+});
+
+test('sendOtpEmail falls back to Resend when Microsoft Graph fails', async () => {
+  clearGraphTokenCache();
+  const calls = [];
+  const env = {
+    M365_TENANT_ID: 'tenant-123',
+    M365_CLIENT_ID: 'client-456',
+    M365_CLIENT_SECRET: 'secret-789',
+    M365_SENDER_EMAIL: 'no-reply@cybersma.org',
+    RESEND_API_KEY: 're_test_key',
+    MAIL_FROM: 'CyberSMA Desk <no-reply@cybersma.org>',
+  };
+  const result = await sendOtpEmail(env, {
+    to: 'a@company.com',
+    code: '654321',
+    fullName: 'Nguyễn Văn A',
+    portalTitle: 'IT Service Desk',
+    workspaceSlug: 'mkt',
+  }, {
+    fetchImpl: async url => {
+      calls.push(String(url));
+      if (String(url).includes('login.microsoftonline.com')) {
+        return new Response(JSON.stringify({ error: 'temporary_failure' }), { status: 500 });
+      }
+      if (String(url).includes('api.resend.com')) {
+        return new Response(JSON.stringify({ id: 'resend-id-1' }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.provider, 'resend');
+  assert.equal(calls.length, 2);
 });
 
 test('autoCloseResolvedTickets closes stale resolved tickets after 3 days and ignores recent ones', async () => {
