@@ -181,7 +181,7 @@ async function sendViaM365Graph(env, payload, fetchImpl = fetch) {
     body: JSON.stringify({ message, saveToSentItems }),
   });
   if (!res.ok) {
-    if (res.status === 401) clearGraphTokenCache();
+    if (res.status === 401 || res.status === 403) clearGraphTokenCache();
     const errBody = await res.json().catch(() => ({}));
     const errMsg = String(errBody?.error?.message || `HTTP ${res.status}`).slice(0, 200);
     throw new Error(`Microsoft Graph sendMail lỗi: ${errMsg}`);
