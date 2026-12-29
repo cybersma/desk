@@ -181,6 +181,32 @@ function mapCategoryToItAsset(category) {
   return map[category] || 'OTHER';
 }
 
+const DEFAULT_AUTO_CLOSE_DAYS = 3;
+
+export async function autoCloseResolvedTickets(db, workspaceId, env = {}, nowSec = Math.floor(Date.now() / 1000)) {
+  const days = Math.max(1, Number(env.AUTO_CLOSE_RESOLVED_DAYS || DEFAULT_AUTO_CLOSE_DAYS));
+  const cutoff = nowSec - days * 86400;
+  const res = await db.prepare(
+    "SELECT id FROM desk_tickets WHERE workspace_id = ? AND status = 'resolved' AND COALESCE(resolved_at, updated_at) <= ? LIMIT 20",
+  ).bind(workspaceId, cutoff).all();
+  const stale = res?.results || [];
+  if (!stale.length) return 0;
+
+  const statements = [];
+  for (const row of stale) {
+    statements.push(
+      db.prepare("UPDATE desk_tickets SET status = 'closed', updated_at = ? WHERE workspace_id = ? AND id = ? AND status = 'resolved'")
+        .bind(nowSec, workspaceId, row.id),
+      db.prepare(`INSERT INTO desk_comments
+        (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
+        VALUES (?, ?, ?, 'system', 'CyberSMA System', '', ?, 1, ?)`)
+        .bind(workspaceId, crypto.randomUUID(), row.id, `Tự động đóng sau ${days} ngày không có phản hồi mới.`, nowSec),
+    );
+  }
+  await db.batch(statements);
+  return stale.length;
+}
+
 export async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -321,10 +347,14 @@ export async function handleRequest(request, env, ctx) {
     if (!row || !safeEqual(token, row.requester_token)) {
       return json({ error: 'Mã ticket hoặc token tra cứu không hợp lệ.' }, 404);
     }
+    const autoClosed = await autoCloseResolvedTickets(env.DB, ws.workspaceId, env);
+    const freshRow = autoClosed > 0
+      ? await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1').bind(ws.workspaceId, row.id).first() || row
+      : row;
     const commentsRes = await env.DB.prepare(
       'SELECT * FROM desk_comments WHERE workspace_id = ? AND ticket_id = ? AND is_internal = 0 ORDER BY created_at ASC',
-    ).bind(ws.workspaceId, row.id).all();
-    return json({ ticket: mapDeskTicket(row), comments: (commentsRes?.results || []).map(mapComment) });
+    ).bind(ws.workspaceId, freshRow.id).all();
+    return json({ ticket: mapDeskTicket(freshRow), comments: (commentsRes?.results || []).map(mapComment) });
   }
   const trackReplyMatch = /^\/api\/public\/tickets\/([^/]+)\/comments$/.exec(path);
   if (trackReplyMatch && request.method === 'POST') {
@@ -382,6 +412,7 @@ export async function handleRequest(request, env, ctx) {
   if (path === '/api/tickets' && request.method === 'GET') {
     const auth = await requireSession(request, env);
     if (auth.error) return auth.error;
+    await autoCloseResolvedTickets(env.DB, auth.session.workspaceId, env);
     const status = url.searchParams.get('status') || '';
     const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
     const res = status

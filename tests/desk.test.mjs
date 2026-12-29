@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { mapWorkspaceRole } from '../src/auth.js';
 import { buildSessionCookie, signSession } from '../src/crypto.js';
-import { handleRequest } from '../src/index.js';
+import { autoCloseResolvedTickets, handleRequest } from '../src/index.js';
 import { destroyWorkspaceData, exportWorkspaceSnapshot, restoreWorkspaceSnapshot, setWorkspaceLifecycle } from '../src/lifecycle.js';
 
 function createMemoryD1() {
@@ -42,7 +42,7 @@ function createMemoryD1() {
       else list.push(row);
       return { results: [], meta: { changes: 1 } };
     }
-    if (q.startsWith('INSERT INTO desk_tickets')) {
+    if (q.startsWith('INSERT INTO desk_tickets') && bindings.length === 14) {
       tables.get('desk_tickets').push({
         workspace_id: bindings[0], id: bindings[1], ticket_code: bindings[2],
         title: bindings[3], description: bindings[4], category: bindings[5], priority: bindings[6],
@@ -53,6 +53,20 @@ function createMemoryD1() {
         created_at: bindings[12], updated_at: bindings[13],
       });
       return { results: [], meta: { changes: 1 } };
+    }
+    if (q.startsWith("SELECT id FROM desk_tickets WHERE workspace_id = ? AND status = 'resolved'")) {
+      const cutoff = Number(bindings[1] || 0);
+      const rows = tables.get('desk_tickets').filter(r =>
+        r.workspace_id === bindings[0]
+        && r.status === 'resolved'
+        && Number(r.resolved_at ?? r.updated_at ?? 0) <= cutoff,
+      );
+      return { results: rows.map(r => ({ id: r.id })), meta: { changes: 0 } };
+    }
+    if (q.startsWith("UPDATE desk_tickets SET status = 'closed'")) {
+      const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[1] && r.id === bindings[2] && r.status === 'resolved');
+      if (row) { row.status = 'closed'; row.updated_at = bindings[0]; }
+      return { results: [], meta: { changes: row ? 1 : 0 } };
     }
     if (q.startsWith('SELECT * FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ?')) {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.ticket_code.toUpperCase() === bindings[1]);
@@ -287,4 +301,21 @@ test('Desk handles public submit, Docs suggestions, SLA, IT Asset sidebar, escal
   assert.ok(wiped.deletedRows >= 1);
   const restored = await restoreWorkspaceSnapshot(env.DB, 'ws_mkt', snap.snapshot);
   assert.equal(restored.restoredCounts.desk_tickets, 1);
+});
+
+test('autoCloseResolvedTickets closes stale resolved tickets after 3 days and ignores recent ones', async () => {
+  const db = createMemoryD1();
+  const now = 1_800_000_000;
+  await db.prepare('INSERT INTO desk_tickets (workspace_id, id, ticket_code, title, status, resolved_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind('ws_mkt', 't_old', 'DSK-2026-0010', 'Old resolved', 'resolved', now - 4 * 86400, now - 4 * 86400).run();
+  await db.prepare('INSERT INTO desk_tickets (workspace_id, id, ticket_code, title, status, resolved_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind('ws_mkt', 't_new', 'DSK-2026-0011', 'Recent resolved', 'resolved', now - 1 * 86400, now - 1 * 86400).run();
+
+  const closedCount = await autoCloseResolvedTickets(db, 'ws_mkt', {}, now);
+  assert.equal(closedCount, 1);
+
+  const oldTicket = await db.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ?').bind('ws_mkt', 't_old').first();
+  const newTicket = await db.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ?').bind('ws_mkt', 't_new').first();
+  assert.equal(oldTicket.status, 'closed');
+  assert.equal(newTicket.status, 'resolved');
 });
