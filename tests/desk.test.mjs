@@ -95,7 +95,8 @@ function createMemoryD1() {
         title: bindings[3], description: bindings[4], category: bindings[5], priority: bindings[6],
         status: 'open', requester_name: bindings[7], requester_email: bindings[8], requester_token: bindings[9],
         first_response_due_at: bindings[10], resolution_due_at: bindings[11],
-        first_response_at: null, resolved_at: null, csat_score: null, csat_comment: null,
+        first_response_at: null, resolved_at: null, assignee_id: null, assignee_name: null,
+        csat_score: null, csat_comment: null,
         it_asset_ticket_id: null, it_asset_ticket_code: null, docs_refs_json: '[]',
         created_at: bindings[12], updated_at: bindings[13],
       });
@@ -130,6 +131,12 @@ function createMemoryD1() {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[0] && r.id === bindings[1]);
       return { results: row ? [{ ...row }] : [], meta: { changes: 0 } };
     }
+    if (q.startsWith('SELECT * FROM desk_tickets WHERE workspace_id = ? AND status = ? ORDER BY')) {
+      return {
+        results: tables.get('desk_tickets').filter(r => r.workspace_id === bindings[0] && r.status === bindings[1]).map(r => ({ ...r })),
+        meta: { changes: 0 },
+      };
+    }
     if (q.startsWith('SELECT * FROM desk_tickets WHERE workspace_id = ? ORDER BY')) {
       return { results: tables.get('desk_tickets').filter(r => r.workspace_id === bindings[0]).map(r => ({ ...r })), meta: { changes: 0 } };
     }
@@ -157,7 +164,14 @@ function createMemoryD1() {
     }
     if (q.startsWith('UPDATE desk_tickets SET status = ?')) {
       const row = tables.get('desk_tickets').find(r => r.workspace_id === bindings[6] && r.id === bindings[7]);
-      if (row) { row.status = bindings[0]; row.priority = bindings[1]; }
+      if (row) {
+        row.status = bindings[0];
+        row.priority = bindings[1];
+        row.assignee_id = bindings[2];
+        row.assignee_name = bindings[3];
+        row.resolved_at = bindings[4];
+        row.updated_at = bindings[5];
+      }
       return { results: [], meta: { changes: row ? 1 : 0 } };
     }
     if (q.startsWith('UPDATE desk_tickets SET first_response_at = ?')) {
@@ -166,13 +180,15 @@ function createMemoryD1() {
       return { results: [], meta: { changes: row ? 1 : 0 } };
     }
     if (q.startsWith('INSERT INTO desk_comments')) {
+      const isSystemLiteral = q.includes("'CyberSMA System'");
+      const isInternalDynamic = q.includes("VALUES (?, ?, ?, 'system', ?, '', ?, ?, ?)");
       tables.get('desk_comments').push({
         workspace_id: bindings[0], id: bindings[1], ticket_id: bindings[2],
         author_type: q.includes("'agent'") ? 'agent' : q.includes("'system'") ? 'system' : 'requester',
-        author_name: q.includes("'system'") ? 'CyberSMA System' : bindings[3],
-        author_email: q.includes("'system'") ? '' : bindings[4],
-        body: q.includes("'system'") ? bindings[3] : bindings[5],
-        is_internal: q.includes(', 1, ?') ? 1 : 0,
+        author_name: isSystemLiteral ? 'CyberSMA System' : bindings[3],
+        author_email: (isSystemLiteral || isInternalDynamic) ? '' : bindings[4],
+        body: isSystemLiteral ? bindings[3] : (isInternalDynamic ? bindings[4] : bindings[5]),
+        is_internal: isInternalDynamic ? Number(bindings[5]) : (q.includes(', 1, ?') ? 1 : 0),
         created_at: bindings[bindings.length - 1],
       });
       return { results: [], meta: { changes: 1 } };
@@ -524,4 +540,98 @@ test('autoCloseResolvedTickets closes stale resolved tickets after 3 days and ig
   const newTicket = await db.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ?').bind('ws_mkt', 't_new').first();
   assert.equal(oldTicket.status, 'closed');
   assert.equal(newTicket.status, 'resolved');
+});
+
+test('POST /api/integrations/portal/actions supports CRUD without recursion, and public ticket emits desk.ticket.created', async () => {
+  const db = createMemoryD1();
+  const emitted = [];
+  const waitPromises = [];
+  const ctx = { waitUntil: p => waitPromises.push(p) };
+  const env = makeEnv(db, {
+    PLATFORM_SERVICE: {
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === '/api/internal/autos/events') {
+          emitted.push(JSON.parse(await req.text()));
+          return new Response(JSON.stringify({ ok: true, triggered: 1 }), { status: 200 });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    },
+  });
+  await setWorkspaceLifecycle(db, 'ws_mkt', 'resume', 'mkt');
+  const authHeaders = { 'content-type': 'application/json', 'x-portal-service-token': 'desk-token' };
+
+  // Unauthorized rejected
+  const unauth = await handleRequest(new Request('https://cybersma-desk.internal/api/integrations/portal/actions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ workspaceId: 'ws_mkt', action: 'list_tickets' }),
+  }), env, ctx);
+  assert.equal(unauth.status, 401);
+
+  // create_ticket via portal actions (MUST NOT emit autos event to prevent loops)
+  const createRes = await handleRequest(new Request('https://cybersma-desk.internal/api/integrations/portal/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ workspaceId: 'ws_mkt', action: 'create_ticket', title: 'Monitor sập', priority: 'urgent', category: 'network' }),
+  }), env, ctx);
+  assert.equal(createRes.status, 201);
+  const createdBody = await createRes.json();
+  assert.equal(createdBody.ok, true);
+  assert.equal(createdBody.ticket.ticketCode, 'DSK-2026-0001');
+  assert.equal(emitted.length, 0);
+
+  // add_comment
+  const cmtRes = await handleRequest(new Request('https://cybersma-desk.internal/api/integrations/portal/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ workspaceId: 'ws_mkt', action: 'add_comment', ticketCode: 'DSK-2026-0001', body: 'Đã kiểm tra thiết bị.', authorName: 'CyberSMA Autos' }),
+  }), env, ctx);
+  assert.equal(cmtRes.status, 200);
+  assert.equal((await cmtRes.json()).isInternal, true);
+
+  // update_ticket
+  const updRes = await handleRequest(new Request('https://cybersma-desk.internal/api/integrations/portal/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ workspaceId: 'ws_mkt', action: 'update_ticket', ticketCode: 'DSK-2026-0001', status: 'in_progress', assigneeName: 'IT Bot' }),
+  }), env, ctx);
+  assert.equal(updRes.status, 200);
+  const updBody = await updRes.json();
+  assert.equal(updBody.ticket.status, 'in_progress');
+  assert.equal(updBody.ticket.assigneeName, 'IT Bot');
+
+  // list_tickets
+  const listRes = await handleRequest(new Request('https://cybersma-desk.internal/api/integrations/portal/actions', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ workspaceId: 'ws_mkt', action: 'list_tickets', status: 'in_progress' }),
+  }), env, ctx);
+  assert.equal(listRes.status, 200);
+  assert.equal((await listRes.json()).count, 1);
+
+  // Public ticket creation emits desk.ticket.created
+  const ws = { workspaceId: 'ws_mkt', workspaceSlug: 'mkt', lifecycle: 'active', portalTitle: 'IT Service Desk' };
+  let capturedOtp = '';
+  const mockGraph = async (url, init) => {
+    if (String(url).includes('login.microsoftonline.com')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
+    capturedOtp = String(JSON.parse(init.body).message.subject).match(/\b(\d{6})\b/)[1];
+    return new Response(null, { status: 202 });
+  };
+  await requestEmployeeOtp(env, ws, 'a@company.com', { fetchImpl: mockGraph, nowSec: 1_800_000_000 });
+  const verified = await verifyEmployeeOtp(env, ws, 'a@company.com', capturedOtp, { nowSec: 1_800_000_010 });
+  const empCookie = verified.setCookie.split(';')[0];
+
+  const pubRes = await handleRequest(new Request('https://desk-mkt.cybersma.org/api/public/tickets', {
+    method: 'POST',
+    headers: { cookie: empCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Không vào được WiFi', category: 'network', priority: 'high' }),
+  }), env, ctx);
+  assert.equal(pubRes.status, 201);
+  await Promise.all(waitPromises);
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].workspaceId, 'ws_mkt');
+  assert.equal(emitted[0].eventType, 'desk.ticket.created');
+  assert.equal(emitted[0].payload.title, 'Không vào được WiFi');
 });

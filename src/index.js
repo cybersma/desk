@@ -192,6 +192,21 @@ function mapCategoryToItAsset(category) {
 
 const DEFAULT_AUTO_CLOSE_DAYS = 3;
 
+function emitAutosEvent(ctx, env, workspaceId, eventType, payload = {}) {
+  const token = env.PORTAL_SERVICE_TOKEN || env.PLATFORM_SSO_SERVICE_TOKEN || '';
+  if (!token || !env.PLATFORM_SERVICE?.fetch || !workspaceId || !eventType) return;
+  const target = env.PLATFORM_AUTOS_EVENTS_URL || 'https://cybersma.org/api/internal/autos/events';
+  const promise = env.PLATFORM_SERVICE.fetch(new Request(target, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-portal-service-token': token,
+    },
+    body: JSON.stringify({ workspaceId, eventType, payload }),
+  })).catch(() => {});
+  if (ctx?.waitUntil) ctx.waitUntil(promise);
+}
+
 export async function autoCloseResolvedTickets(db, workspaceId, env = {}, nowSec = Math.floor(Date.now() / 1000)) {
   const days = Math.max(1, Number(env.AUTO_CLOSE_RESOLVED_DAYS || DEFAULT_AUTO_CLOSE_DAYS));
   const cutoff = nowSec - days * 86400;
@@ -243,6 +258,86 @@ export async function handleRequest(request, env, ctx) {
       }
       if (path === '/api/integrations/portal/restore' && request.method === 'POST') {
         return json(await restoreWorkspaceSnapshot(env.DB, workspaceId, body.snapshot));
+      }
+      if (path === '/api/integrations/portal/actions' && request.method === 'POST') {
+        if (!workspaceId || workspaceId.toLowerCase() === 'legacy') {
+          return json({ error: 'workspaceId không hợp lệ.' }, 400);
+        }
+        const action = String(body.action || '').trim().toLowerCase();
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (action === 'create_ticket') {
+          const title = String(body.title || '').trim().slice(0, 200);
+          if (!title) return json({ error: 'Thiếu tiêu đề ticket.' }, 400);
+          const description = String(body.description || '').trim().slice(0, 4000);
+          const priority = ['low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : 'medium';
+          const category = ['hardware', 'software', 'access', 'network', 'support', 'other'].includes(body.category) ? body.category : 'support';
+          const requesterName = String(body.requesterName || 'CyberSMA Autos').trim().slice(0, 120);
+          const requesterEmail = String(body.requesterEmail || 'autos@cybersma.org').trim().toLowerCase().slice(0, 160);
+          const sla = await resolveSlaMinutes(env.DB, workspaceId, priority);
+          const ticketCode = await nextTicketCode(env.DB, workspaceId, nowSec);
+          const id = crypto.randomUUID();
+          const requesterToken = randomToken(18);
+          await env.DB.prepare(`INSERT INTO desk_tickets
+            (workspace_id, id, ticket_code, title, description, category, priority, status, requester_name, requester_email, requester_token,
+             first_response_due_at, resolution_due_at, docs_refs_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, '[]', ?, ?)`)
+            .bind(
+              workspaceId, id, ticketCode, title, description, category, priority,
+              requesterName, requesterEmail, requesterToken,
+              nowSec + sla.firstResponse * 60,
+              nowSec + sla.resolution * 60,
+              nowSec, nowSec,
+            ).run();
+          const row = await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1').bind(workspaceId, id).first();
+          return json({ ok: true, ticket: row ? mapDeskTicket(row) : { id, ticketCode, title, priority, status: 'open' } }, 201);
+        }
+        if (action === 'list_tickets') {
+          const statusFilter = String(body.status || '').trim().toLowerCase();
+          const breachedOnly = Boolean(body.breachedOnly);
+          const limit = Math.min(50, Math.max(1, Number(body.limit || 20)));
+          const res = statusFilter && ['open', 'in_progress', 'waiting', 'resolved', 'closed'].includes(statusFilter)
+            ? await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?').bind(workspaceId, statusFilter, limit).all()
+            : await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?').bind(workspaceId, limit).all();
+          let tickets = (res?.results || []).map(row => mapDeskTicket(row));
+          if (breachedOnly) tickets = tickets.filter(t => t.firstResponseBreached || t.resolutionBreached);
+          return json({ ok: true, count: tickets.length, tickets });
+        }
+        if (action === 'add_comment' || action === 'update_ticket') {
+          const refId = String(body.ticketId || '').trim();
+          const refCode = String(body.ticketCode || '').trim().toUpperCase();
+          const row = refId
+            ? await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1').bind(workspaceId, refId).first()
+            : (refCode
+              ? await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND upper(ticket_code) = ? LIMIT 1').bind(workspaceId, refCode).first()
+              : null);
+          if (!row) return json({ error: 'Không tìm thấy ticket Desk.' }, 404);
+          if (action === 'add_comment') {
+            const message = String(body.body || body.message || '').trim().slice(0, 4000);
+            if (!message) return json({ error: 'Nội dung ghi chú trống.' }, 400);
+            const authorName = String(body.authorName || 'CyberSMA Autos').trim().slice(0, 120);
+            const isInternal = body.isInternal === false ? 0 : 1;
+            const commentId = crypto.randomUUID();
+            await env.DB.batch([
+              env.DB.prepare(`INSERT INTO desk_comments
+                (workspace_id, id, ticket_id, author_type, author_name, author_email, body, is_internal, created_at)
+                VALUES (?, ?, ?, 'system', ?, '', ?, ?, ?)`)
+                .bind(workspaceId, commentId, row.id, authorName, message, isInternal, nowSec),
+              env.DB.prepare('UPDATE desk_tickets SET updated_at = ? WHERE workspace_id = ? AND id = ?')
+                .bind(nowSec, workspaceId, row.id),
+            ]);
+            return json({ ok: true, commentId, ticketId: row.id, ticketCode: row.ticket_code, isInternal: isInternal === 1 });
+          }
+          const status = ['open', 'in_progress', 'waiting', 'resolved', 'closed'].includes(body.status) ? body.status : row.status;
+          const priority = ['low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : row.priority;
+          const assigneeName = body.assigneeName !== undefined ? String(body.assigneeName || '').trim().slice(0, 120) : row.assignee_name;
+          const resolvedAt = ['resolved', 'closed'].includes(status) ? (row.resolved_at || nowSec) : null;
+          await env.DB.prepare(
+            'UPDATE desk_tickets SET status = ?, priority = ?, assignee_id = ?, assignee_name = ?, resolved_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ?',
+          ).bind(status, priority, row.assignee_id || null, assigneeName, resolvedAt, nowSec, workspaceId, row.id).run();
+          const updated = await env.DB.prepare('SELECT * FROM desk_tickets WHERE workspace_id = ? AND id = ? LIMIT 1').bind(workspaceId, row.id).first();
+          return json({ ok: true, ticket: updated ? mapDeskTicket(updated) : { ...mapDeskTicket(row), status, priority, assigneeName } });
+        }
+        return json({ error: `Action Desk không hợp lệ: "${action}".` }, 400);
       }
     } catch (err) {
       return json({ error: err?.message || 'Portal operation failed' }, err?.status || 400);
@@ -391,11 +486,23 @@ export async function handleRequest(request, env, ctx) {
         nowSec, nowSec,
       ).run();
     trackUsage(ctx, env, ws.workspaceId, startMs, 3, 3);
+    const trackingUrl = `${requestOrigin(request)}/#track=${encodeURIComponent(ticketCode)}&token=${encodeURIComponent(requesterToken)}`;
+    emitAutosEvent(ctx, env, ws.workspaceId, 'desk.ticket.created', {
+      ticketId: id,
+      ticketCode,
+      title,
+      description,
+      category,
+      priority,
+      requesterName,
+      requesterEmail,
+      trackingUrl,
+    });
     return json({
       ok: true,
       ticketCode,
       requesterToken,
-      trackingUrl: `${requestOrigin(request)}/#track=${encodeURIComponent(ticketCode)}&token=${encodeURIComponent(requesterToken)}`,
+      trackingUrl,
       firstResponseDueAt: nowSec + sla.firstResponse * 60,
       resolutionDueAt: nowSec + sla.resolution * 60,
     }, 201);
