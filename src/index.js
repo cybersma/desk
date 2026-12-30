@@ -238,6 +238,29 @@ export async function handleRequest(request, env, ctx) {
 
   if (path === '/api/health') return healthResponse();
 
+  // Interactive standalone demo on desk-demo.<domain> (zero D1 reads/writes, zero emails)
+  const isDemoHost = extractTenantDeskSlug(request) === 'demo';
+  if (isDemoHost && request.method === 'GET' && (path === '/' || path === '/demo' || path === '/demo.html')) {
+    const assetUrl = new URL('/demo.html', request.url);
+    let res = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: 'GET', headers: request.headers }));
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (loc) {
+        const nextUrl = new URL(loc, request.url);
+        res = await env.ASSETS.fetch(new Request(nextUrl.toString(), { method: 'GET', headers: request.headers }));
+      }
+    }
+    const headers = new Headers(res.headers);
+    headers.set('cache-control', 'no-store');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
+  if (isDemoHost && path === '/api/public/info' && request.method === 'GET') {
+    return json({ portalTitle: 'IT Service Desk (Demo)', workspaceSlug: 'demo', authMode: 'demo', mailConfigured: false });
+  }
+  if (isDemoHost && path.startsWith('/api/')) {
+    return json({ error: 'Bản demo chạy dữ liệu giả lập trên trình duyệt.', demo: true }, 403);
+  }
+
   // --- Portal integration endpoints (Service Token) ---
   if (path.startsWith('/api/integrations/portal/')) {
     if (!isPortalServiceAuthorized(request, env)) {

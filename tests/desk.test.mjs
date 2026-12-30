@@ -635,3 +635,38 @@ test('POST /api/integrations/portal/actions supports CRUD without recursion, and
   assert.equal(emitted[0].eventType, 'desk.ticket.created');
   assert.equal(emitted[0].payload.title, 'Không vào được WiFi');
 });
+
+test('desk-demo serves interactive demo HTML without touching D1', async () => {
+  const fetchedPaths = [];
+  const env = {
+    DB: {
+      prepare() {
+        throw new Error('desk-demo must not query D1');
+      },
+    },
+    ASSETS: {
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        fetchedPaths.push(p);
+        return new Response(`<html>${p}</html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      },
+    },
+  };
+
+  const demoRoot = await handleRequest(new Request('https://desk-demo.cybersma.org/'), env, {});
+  assert.equal(demoRoot.status, 200);
+  assert.equal(demoRoot.headers.get('cache-control'), 'no-store');
+  assert.equal(fetchedPaths[0], '/demo.html');
+
+  const demoInfo = await handleRequest(new Request('https://desk-demo.cybersma.org/api/public/info'), env, {});
+  assert.equal(demoInfo.status, 200);
+  assert.equal((await demoInfo.json()).authMode, 'demo');
+
+  const demoApi = await handleRequest(new Request('https://desk-demo.cybersma.org/api/tickets'), env, {});
+  assert.equal(demoApi.status, 403);
+  assert.equal((await demoApi.json()).demo, true);
+
+  const tenantRoot = await handleRequest(new Request('https://desk-mkt.cybersma.org/'), env, {});
+  assert.equal(tenantRoot.status, 200);
+  assert.equal(fetchedPaths[1], '/');
+});

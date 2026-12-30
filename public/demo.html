@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demo CyberSMA Desk — IT Service Desk &amp; Helpdesk</title>
+  <meta name="description" content="Dùng thử trực tiếp CyberSMA Desk: cổng tự phục vụ nhân viên (OTP), hàng đợi IT Admin, SLA đếm ngược, CSAT, gợi ý SOP từ Docs và đẩy ticket sang IT Asset.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="app.css?v=3">
+  <style>
+    body {
+      font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .brand-mark {
+      font-weight: 700;
+    }
+    .demo-bar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: #0f172a;
+      color: #f8fafc;
+      border-bottom: 1px solid rgba(255, 255, 255, .1);
+      padding: 8px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: .82rem;
+    }
+    .demo-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .demo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(243, 128, 32, .2);
+      color: #fdba74;
+      border: 1px solid rgba(243, 128, 32, .45);
+      font-size: .7rem;
+      font-weight: 700;
+      letter-spacing: .04em;
+      white-space: nowrap;
+    }
+    .demo-pill::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #f38020;
+    }
+    .demo-note {
+      color: #cbd5e1;
+      font-size: .8rem;
+    }
+    .demo-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .demo-role-switch {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, .08);
+      border: 1px solid rgba(255, 255, 255, .12);
+    }
+    .demo-role-btn {
+      border: 0;
+      background: transparent;
+      color: #cbd5e1;
+      font: inherit;
+      font-size: .78rem;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .demo-role-btn.is-active {
+      background: #f38020;
+      color: #fff;
+    }
+    .demo-bar-btn {
+      border: 1px solid rgba(255, 255, 255, .2);
+      background: rgba(255, 255, 255, .06);
+      color: #f8fafc;
+      font: inherit;
+      font-size: .78rem;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .demo-bar-btn:hover {
+      background: rgba(255, 255, 255, .14);
+    }
+    .demo-bar-cta {
+      background: #fff;
+      color: #0f172a;
+      border-color: #fff;
+    }
+    .demo-bar-cta:hover {
+      background: #e2e8f0;
+    }
+    .demo-sample-hints {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+      font-size: .78rem;
+      color: var(--muted);
+    }
+    .demo-chip {
+      border: 1px dashed var(--border);
+      background: #f8fafd;
+      color: var(--info);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font: inherit;
+      font-size: .75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .demo-chip:hover {
+      border-color: var(--info);
+      background: #eff6ff;
+    }
+    .demo-otp-code-pill {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #1d4ed8;
+      color: #fff;
+      font-weight: 700;
+      letter-spacing: 2px;
+    }
+    .csat-row {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid #bbf7d0;
+      background: #f0fdf4;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: .86rem;
+    }
+    .demo-detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .demo-footer {
+      max-width: 1220px;
+      margin: 28px auto 32px;
+      padding: 0 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      color: var(--muted);
+      font-size: .8rem;
+    }
+    .demo-footer a {
+      color: var(--accent-dark);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .demo-footer a:hover {
+      text-decoration: underline;
+    }
+    @media (max-width: 900px) {
+      .agent-layout {
+        grid-template-columns: 1fr;
+      }
+      .grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 640px) {
+      .demo-bar {
+        padding: 8px 12px;
+      }
+      .demo-note {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="demo-bar" role="region" aria-label="Thanh điều khiển bản Demo">
+    <div class="demo-bar-left">
+      <span class="demo-pill">DEMO TƯƠNG TÁC</span>
+      <span class="demo-note">Dữ liệu mẫu chạy cục bộ trên trình duyệt — không ghi database, không gửi email thật.</span>
+    </div>
+    <div class="demo-bar-actions">
+      <div class="demo-role-switch" role="group" aria-label="Chuyển góc nhìn demo">
+        <button type="button" class="demo-role-btn is-active" id="demo-role-admin" data-demo-role="admin">IT Admin</button>
+        <button type="button" class="demo-role-btn" id="demo-role-employee" data-demo-role="employee">Nhân viên (OTP)</button>
+      </div>
+      <button type="button" class="demo-bar-btn" id="demo-reset-btn">Đặt lại mẫu</button>
+      <a class="demo-bar-btn demo-bar-cta" href="https://cybersma.org/portal.html">Dùng miễn phí →</a>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <div>
+        <strong id="portal-title">IT Service Desk</strong>
+        <small id="workspace-badge">desk-demo.cybersma.org</small>
+      </div>
+    </div>
+    <nav class="top-nav">
+      <button type="button" class="tab-btn" data-mode="submit">Gửi yêu cầu</button>
+      <button type="button" class="tab-btn" data-mode="mine" id="mine-tab" hidden>Ticket của tôi</button>
+      <button type="button" class="tab-btn" data-mode="track">Tra cứu mã cũ</button>
+      <button type="button" class="tab-btn is-active" data-mode="agent" id="agent-tab">Hàng đợi Agent</button>
+    </nav>
+    <div class="top-auth">
+      <div id="employee-user" class="agent-user" hidden>
+        <span id="employee-name" class="badge ok">Nhân viên</span>
+        <button type="button" class="btn-ghost btn-sm" id="employee-logout-btn">Đăng xuất</button>
+      </div>
+      <button type="button" class="btn-ghost btn-sm" id="sso-login-btn" hidden>Đăng nhập IT Admin</button>
+      <div id="agent-user" class="agent-user">
+        <span id="agent-name">IT Admin (Demo)</span>
+        <button type="button" class="btn-ghost btn-sm" id="logout-btn">Đăng xuất</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Public Submit Form (Simulated Employee Email OTP) -->
+    <section id="view-submit" class="card narrow" hidden>
+      <h1>Gửi yêu cầu hỗ trợ IT</h1>
+
+      <div id="otp-gate">
+        <p class="muted">Cổng nội bộ dành riêng cho nhân viên có hồ sơ trên IT Asset. Nhập email công ty mẫu để nhận mã OTP 6 số (mô phỏng ngay trên màn hình).</p>
+
+        <form id="otp-request-form" class="form-stack">
+          <label>Email công ty *
+            <input name="email" id="otp-email-input" type="email" required maxlength="160" placeholder="minh.tran@acme-demo.vn" value="minh.tran@acme-demo.vn">
+          </label>
+          <div class="demo-sample-hints">
+            <span>Chọn nhanh:</span>
+            <button type="button" class="demo-chip" data-fill-email="minh.tran@acme-demo.vn">minh.tran@acme-demo.vn</button>
+            <button type="button" class="demo-chip" data-fill-email="lan.nguyen@acme-demo.vn">lan.nguyen@acme-demo.vn</button>
+            <button type="button" class="demo-chip" data-fill-email="huy.pham@acme-demo.vn">huy.pham@acme-demo.vn</button>
+          </div>
+          <button type="submit" class="btn-primary" id="otp-request-btn">Gửi mã OTP</button>
+        </form>
+
+        <form id="otp-verify-form" class="form-stack" hidden>
+          <div class="info-box" id="otp-sent-info">Đã tạo mã OTP mô phỏng gồm 6 chữ số.</div>
+          <label>Mã OTP (6 chữ số) *
+            <input name="code" id="otp-code-input" class="otp-code-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" autocomplete="one-time-code">
+          </label>
+          <div class="inline-row">
+            <button type="submit" class="btn-primary" id="otp-verify-btn">Xác nhận đăng nhập</button>
+            <button type="button" class="btn-ghost" id="otp-resend-btn">Gửi lại mã</button>
+            <button type="button" class="btn-ghost" id="otp-change-email-btn">Đổi email</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="submit-verified" hidden>
+        <div class="employee-profile-card" id="employee-profile-card"></div>
+        <form id="submit-form" class="form-stack">
+          <label>Tiêu đề yêu cầu *
+            <input name="title" id="ticket-title-input" required maxlength="200" placeholder="Vd: Không kết nối được VPN / Lỗi màn hình nhấp nháy">
+          </label>
+          <div class="demo-sample-hints" style="margin-top: -6px;">
+            <span>Thử gợi ý Docs:</span>
+            <button type="button" class="demo-chip" data-fill-title="Không kết nối được VPN văn phòng">VPN</button>
+            <button type="button" class="demo-chip" data-fill-title="Mạng Wi-Fi tầng 4 bị ngắt liên tục">Wi-Fi</button>
+            <button type="button" class="demo-chip" data-fill-title="Cấp quyền Microsoft 365 & Outlook">Outlook</button>
+          </div>
+          <div id="docs-suggest-box" class="suggest-box" hidden>
+            <strong>Gợi ý từ CyberSMA Docs (tự xử lý nhanh):</strong>
+            <div id="docs-suggest-list" class="suggest-list"></div>
+          </div>
+          <div class="grid-2">
+            <label>Danh mục
+              <select name="category">
+                <option value="support">Hỗ trợ chung</option>
+                <option value="hardware">Phần cứng / Thiết bị</option>
+                <option value="software">Phần mềm / License</option>
+                <option value="network">Mạng / Wi-Fi / VPN</option>
+                <option value="access">Tài khoản / Cấp quyền</option>
+                <option value="other">Khác</option>
+              </select>
+            </label>
+            <label>Mức độ ưu tiên
+              <select name="priority">
+                <option value="medium">Trung bình (SLA 24h)</option>
+                <option value="low">Thấp (SLA 48h)</option>
+                <option value="high">Cao (SLA 8h)</option>
+                <option value="urgent">Khẩn cấp (SLA 4h)</option>
+              </select>
+            </label>
+          </div>
+          <label>Mô tả chi tiết
+            <textarea name="description" rows="4" maxlength="4000" placeholder="Mô tả tình trạng, mã máy (nếu có), thời điểm xảy ra..."></textarea>
+          </label>
+          <button type="submit" class="btn-primary">Gửi yêu cầu</button>
+        </form>
+        <div id="submit-result" class="success-box" hidden></div>
+      </div>
+    </section>
+
+    <!-- Employee My Tickets View -->
+    <section id="view-mine" hidden>
+      <div class="agent-layout">
+        <div class="card">
+          <h2>Ticket của tôi</h2>
+          <p class="muted" id="mine-subtitle">Danh sách yêu cầu gửi từ email đã xác thực.</p>
+          <div id="mine-ticket-list" class="ticket-list"></div>
+        </div>
+        <div class="card" id="mine-detail">
+          <p class="muted">Chọn một ticket bên trái để xem tiến độ, trao đổi với IT và đánh giá CSAT.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Legacy Track View -->
+    <section id="view-track" class="card narrow" hidden>
+      <h1>Tra cứu tiến độ ticket</h1>
+      <p class="muted">Dành cho link tra cứu cũ có kèm token. Nếu bạn đã đăng nhập bằng OTP, hãy mở mục <strong>Ticket của tôi</strong>.</p>
+      <form id="track-form" class="inline-row">
+        <input name="ticketCode" id="track-code-input" placeholder="Mã ticket (vd: DSK-2026-0002)" required>
+        <input name="token" id="track-token-input" placeholder="Token tra cứu" required>
+        <button type="submit" class="btn-primary">Xem</button>
+      </form>
+      <div class="demo-sample-hints" style="margin-top: -6px; margin-bottom: 12px;">
+        <span>Mã mẫu:</span>
+        <button type="button" class="demo-chip" id="demo-fill-track-btn">DSK-2026-0002 · demo-track-0002</button>
+      </div>
+      <div id="track-detail" hidden></div>
+    </section>
+
+    <!-- Agent Queue View -->
+    <section id="view-agent">
+      <div class="metrics" id="agent-metrics"></div>
+      <div class="agent-layout">
+        <div class="card">
+          <div class="filter-row">
+            <input id="agent-search" type="search" placeholder="Tìm mã, tiêu đề, email...">
+            <select id="agent-status-filter">
+              <option value="">Tất cả trạng thái</option>
+              <option value="open">Mở (Open)</option>
+              <option value="in_progress">Đang xử lý</option>
+              <option value="waiting">Chờ phản hồi</option>
+              <option value="resolved">Đã xử lý</option>
+              <option value="closed">Đã đóng</option>
+            </select>
+          </div>
+          <div id="agent-ticket-list" class="ticket-list"></div>
+        </div>
+
+        <div class="card" id="agent-detail">
+          <p class="muted">Chọn một ticket bên trái để xem chi tiết, thiết bị IT Asset liên quan và phản hồi.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="demo-footer">
+    <span>CyberSMA Desk Demo · Chạy trên dữ liệu giả lập cục bộ</span>
+    <a href="https://cybersma.org/">← Quay lại trang chủ CYBERSMA</a>
+  </footer>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="demo.js?v=1" defer></script>
+</body>
+</html>
