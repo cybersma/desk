@@ -567,7 +567,7 @@
       const top = el('div', 'badges');
       top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
       if (t.itAssetTicketCode) top.append(el('span', 'badge warn', `IT Asset: ${t.itAssetTicketCode}`));
-      row.append(top, el('strong', '', t.title), el('small', '', `${t.requesterName} · ${t.requesterEmail} · ${STATUS_LABELS[t.status] || t.status}`));
+      row.append(top, el('strong', '', t.title), el('small', '', `${t.requesterName} · ${STATUS_LABELS[t.status] || t.status}`));
       row.addEventListener('click', () => {
         state.selectedId = t.id;
         renderAgentQueue();
@@ -585,15 +585,28 @@
     const host = document.getElementById('agent-detail');
     const nodes = [];
 
-    const badges = el('div', 'badges');
-    badges.append(el('span', 'badge info', ticket.ticketCode), el('span', 'badge', STATUS_LABELS[ticket.status] || ticket.status), el('span', 'badge', ticket.priority), slaBadge(ticket));
-    if (ticket.csatScore) badges.append(el('span', 'badge ok', `CSAT: ${ticket.csatScore}/5 ★`));
-    nodes.push(badges, el('h2', '', ticket.title), el('p', 'muted', `${ticket.requesterName} <${ticket.requesterEmail}> · Tạo lúc ${formatDate(ticket.createdAt)}`));
-    if (ticket.description) nodes.push(el('p', '', ticket.description));
+    const PRIORITY_LABELS = {
+      low: 'Thấp',
+      medium: 'Trung bình',
+      high: 'Cao',
+      urgent: 'Khẩn cấp',
+    };
+    const statusLabel = STATUS_LABELS[ticket.status] || ticket.status;
+    const priorityLabel = PRIORITY_LABELS[ticket.priority] || ticket.priority;
 
-    const bar = el('div', 'inline-row');
+    // Header
+    const head = el('div', 'ticket-detail-head');
+    const badges = el('div', 'badges');
+    badges.append(el('span', 'badge info', ticket.ticketCode), el('span', 'badge', statusLabel), el('span', 'badge', priorityLabel), slaBadge(ticket));
+    if (ticket.csatScore) badges.append(el('span', 'badge ok', `CSAT: ${ticket.csatScore}/5 ★`));
+    head.append(badges, el('h2', '', ticket.title), el('p', 'ticket-meta-line', `${ticket.requesterName} <${ticket.requesterEmail}> · Tạo lúc ${formatDate(ticket.createdAt)}`));
+    nodes.push(head);
+
+    // Grouped Action Toolbar
+    const bar = el('div', 'ticket-action-bar');
+    const leftGroup = el('div', 'ticket-action-group');
     const statusSel = el('select');
-    [['open', 'Open'], ['in_progress', 'Đang xử lý'], ['waiting', 'Chờ phản hồi'], ['resolved', 'Đã xử lý'], ['closed', 'Đóng']]
+    [['open', 'Đang mở'], ['in_progress', 'Đang xử lý'], ['waiting', 'Chờ phản hồi'], ['resolved', 'Đã xử lý'], ['closed', 'Đóng']]
       .forEach(([v, l]) => statusSel.append(new Option(l, v, false, v === ticket.status)));
     statusSel.addEventListener('change', () => {
       ticket.status = statusSel.value;
@@ -612,10 +625,12 @@
       toast('Đã nhận xử lý ticket (demo).');
       renderAgentQueue();
     });
-    bar.append(statusSel, assignBtn);
+    leftGroup.append(statusSel, assignBtn);
+    bar.append(leftGroup);
 
+    const rightGroup = el('div', 'ticket-action-group');
     if (ticket.itAssetTicketCode) {
-      bar.append(el('span', 'badge ok', `Đã đẩy sang IT Asset: ${ticket.itAssetTicketCode}`));
+      rightGroup.append(el('span', 'badge ok', `Đã đẩy sang IT Asset: ${ticket.itAssetTicketCode}`));
     } else if (ticket.status !== 'closed') {
       const tplSel = el('select');
       [
@@ -643,45 +658,44 @@
         toast(`Đã tạo ticket mô phỏng trên IT Asset: ${code}`);
         renderAgentQueue();
       });
-      bar.append(tplSel, escBtn);
+      rightGroup.append(tplSel, escBtn);
     }
+    if (rightGroup.children.length) bar.append(rightGroup);
     nodes.push(bar);
 
-    // IT Asset Context Box
-    const emp = findEmployee(ticket.requesterEmail);
-    const itBox = el('div', 'it-context-box');
-    itBox.append(el('strong', '', 'Thiết bị & License từ IT Asset:'));
-    const sub = el('div');
-    sub.append(el('div', '', `${emp.fullName} (${emp.department}) — ${emp.email}`));
-    const ul = el('ul', 'it-device-list');
-    emp.laptops.forEach(l => ul.append(el('li', '', `Laptop: ${l.model} (${l.serialNumber})`)));
-    emp.desktopPcs.forEach(p => ul.append(el('li', '', `PC: ${p.assetCode} — ${p.model}`)));
-    emp.monitors.forEach(m => ul.append(el('li', '', `Màn hình: ${m.assetCode} — ${m.model}`)));
-    emp.licenses.forEach(lic => ul.append(el('li', '', `License: ${lic.softwareName}`)));
-    sub.append(ul);
-    itBox.append(sub);
-    nodes.push(itBox);
+    // 2-column Ticket Body
+    const body = el('div', 'ticket-detail-body');
+    const mainCol = el('div', 'ticket-main-col');
+    const sideCol = el('aside', 'ticket-side-col');
+
+    if (ticket.description) {
+      mainCol.append(el('p', 'ticket-desc-box', ticket.description));
+    }
 
     // Comments
-    nodes.push(el('h3', '', `Trao đổi (${ticket.comments.length})`));
+    const convSection = el('div');
+    const convHead = el('div', 'ticket-section-head');
+    convHead.append(el('h3', '', 'Trao đổi'), el('span', 'ticket-count-pill', ticket.comments.length));
     const stack = el('div', 'comment-stack');
     for (const c of ticket.comments) {
       const box = el('div', `comment${c.isInternal ? ' internal' : ''}${c.authorType === 'system' ? ' system' : ''}`);
       const meta = el('div', 'comment-meta');
-      meta.append(el('span', '', `${c.authorName}${c.isInternal ? ' · Ghi chú nội bộ' : ''}`), el('span', '', formatDate(c.createdAt)));
-      box.append(meta, el('div', '', c.body));
+      const author = el('strong', '', `${c.authorName}${c.isInternal ? ' · Ghi chú nội bộ' : ''}`);
+      meta.append(author, el('span', '', formatDate(c.createdAt)));
+      box.append(meta, el('div', 'comment-body', c.body));
       stack.append(box);
     }
-    nodes.push(stack);
+    convSection.append(convHead, stack);
+    mainCol.append(convSection);
 
-    // Reply + Docs picker
+    // Reply Composer + Collapsible Docs Picker
     const isClosed = ticket.status === 'closed';
-    const replyForm = el('form', 'form-stack');
+    const replyForm = el('form', 'reply-composer');
     const textarea = el('textarea');
     textarea.rows = 3;
     textarea.required = true;
     textarea.placeholder = isClosed
-      ? 'Ticket đã đóng — chỉ có thể lưu ghi chú nội bộ (hoặc đổi trạng thái về Open để trả lời).'
+      ? 'Ticket đã đóng — chỉ có thể lưu ghi chú nội bộ (hoặc đổi trạng thái về Đang mở để trả lời).'
       : 'Nhập phản hồi cho người gửi hoặc ghi chú nội bộ...';
     const internalChk = el('input');
     internalChk.type = 'checkbox';
@@ -689,15 +703,20 @@
       internalChk.checked = true;
       internalChk.disabled = true;
     }
-    const chkLabel = el('label');
-    chkLabel.style.flexDirection = 'row';
-    chkLabel.style.alignItems = 'center';
+    const chkLabel = el('label', 'reply-internal-toggle');
     chkLabel.append(internalChk, el('span', '', isClosed ? 'Ghi chú nội bộ (ticket đã đóng)' : 'Ghi chú nội bộ (chỉ IT thấy)'));
 
+    const submitBtn = el('button', 'btn-primary', isClosed ? 'Lưu ghi chú nội bộ' : 'Gửi phản hồi');
+    submitBtn.type = 'submit';
+    const toolbar = el('div', 'reply-toolbar');
+    toolbar.append(chkLabel, submitBtn);
+
+    const docsDetails = el('details', 'docs-picker-details');
+    docsDetails.append(el('summary', '', 'Chèn SOP / Runbook từ CyberSMA Docs'));
     const docsBox = el('div', 'docs-picker');
     const docsRow = el('div', 'inline-row');
     const docsQuery = el('input');
-    docsQuery.placeholder = 'Tìm SOP / Runbook từ CyberSMA Docs để chèn link...';
+    docsQuery.placeholder = 'Tìm SOP / Runbook từ CyberSMA Docs...';
     const docsBtn = el('button', 'btn-ghost btn-sm', 'Tìm Docs');
     docsBtn.type = 'button';
     const docsResults = el('div', 'suggest-list');
@@ -722,9 +741,8 @@
     });
     docsRow.append(docsQuery, docsBtn);
     docsBox.append(docsRow, docsResults);
+    docsDetails.append(docsBox);
 
-    const submitBtn = el('button', 'btn-primary', isClosed ? 'Lưu ghi chú nội bộ' : 'Gửi phản hồi');
-    submitBtn.type = 'submit';
     replyForm.addEventListener('submit', e => {
       e.preventDefault();
       const now = Math.floor(Date.now() / 1000);
@@ -744,9 +762,50 @@
       toast(internalChk.checked ? 'Đã lưu ghi chú nội bộ (demo).' : 'Đã gửi phản hồi (demo).');
       renderAgentQueue();
     });
-    replyForm.append(textarea, chkLabel, docsBox, submitBtn);
-    nodes.push(replyForm);
+    replyForm.append(textarea, toolbar, docsDetails);
+    mainCol.append(replyForm);
 
+    // Side Column: Ticket Info Card
+    const metaCard = el('div', 'ticket-meta-card');
+    metaCard.append(el('h3', '', 'Thông tin ticket'));
+    const dl = el('dl', 'ticket-meta-list');
+    const addMetaRow = (label, value) => {
+      const row = el('div', 'ticket-meta-row');
+      row.append(el('dt', '', label), el('dd', '', value));
+      dl.append(row);
+    };
+    addMetaRow('Người gửi', ticket.requesterName);
+    addMetaRow('Email', ticket.requesterEmail);
+    addMetaRow('Trạng thái', statusLabel);
+    addMetaRow('Ưu tiên', priorityLabel);
+    addMetaRow('Phụ trách', ticket.assigneeName || 'Chưa phân công');
+    if (ticket.itAssetTicketCode) addMetaRow('IT Asset', ticket.itAssetTicketCode);
+    metaCard.append(dl);
+    sideCol.append(metaCard);
+
+    // Side Column: Structured IT Asset Context Box
+    const emp = findEmployee(ticket.requesterEmail);
+    const itBox = el('div', 'it-context-box');
+    itBox.append(el('strong', '', 'Thiết bị & License từ IT Asset'));
+    const addDeviceItem = (ul, kind, text) => {
+      const li = el('li', 'it-device-item');
+      li.append(el('span', 'it-device-kind', kind), el('span', 'it-device-text', text));
+      ul.append(li);
+    };
+    const sub = el('div');
+    sub.append(el('div', 'it-emp-head', `${emp.fullName} · ${emp.department}`));
+    sub.append(el('div', 'it-emp-sub', emp.email));
+    const ul = el('ul', 'it-device-list');
+    emp.laptops.forEach(l => addDeviceItem(ul, 'Laptop', `${l.model} (${l.serialNumber})`));
+    emp.desktopPcs.forEach(p => addDeviceItem(ul, 'PC', `${p.assetCode} — ${p.model}`));
+    emp.monitors.forEach(m => addDeviceItem(ul, 'Màn hình', `${m.assetCode} — ${m.model}`));
+    emp.licenses.forEach(lic => addDeviceItem(ul, 'License', lic.softwareName));
+    sub.append(ul);
+    itBox.append(sub);
+    sideCol.append(itBox);
+
+    body.append(mainCol, sideCol);
+    nodes.push(body);
     host.replaceChildren(...nodes);
   }
 

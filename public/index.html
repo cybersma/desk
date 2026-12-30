@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CyberSMA Desk — IT Service Desk &amp; Helpdesk</title>
-  <link rel="stylesheet" href="app.css?v=3">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="app.css?v=4">
 </head>
 <body>
   <header class="topbar">
@@ -132,7 +135,7 @@
     <section id="view-agent" hidden>
       <div class="metrics" id="agent-metrics"></div>
       <div class="agent-layout">
-        <div class="card">
+        <div class="card queue-card">
           <div class="filter-row">
             <input id="agent-search" type="search" placeholder="Tìm mã, tiêu đề, email...">
             <select id="agent-status-filter">
@@ -147,7 +150,7 @@
           <div id="agent-ticket-list" class="ticket-list"></div>
         </div>
 
-        <div class="card" id="agent-detail">
+        <div class="card detail-card" id="agent-detail">
           <p class="muted">Chọn một ticket bên trái để xem chi tiết, thiết bị IT Asset liên quan và phản hồi.</p>
         </div>
       </div>
@@ -155,6 +158,6 @@
   </main>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="app.js?v=4" defer></script>
+  <script src="app.js?v=5" defer></script>
 </body>
 </html>
