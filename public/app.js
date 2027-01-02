@@ -119,10 +119,12 @@ function startOtpCooldown(seconds = 60) {
 }
 
 function renderTicketConversation(host, ticket, comments, { token = '', onReload }) {
+  const convStatusLabel = { open: 'Đang mở', in_progress: 'Đang xử lý', waiting: 'Chờ phản hồi', resolved: 'Đã xử lý', closed: 'Đã đóng' }[ticket.status] || ticket.status;
+  const convPriorityLabel = { low: 'Thấp', medium: 'Trung bình', high: 'Cao', urgent: 'Khẩn cấp' }[ticket.priority] || ticket.priority;
   const nodes = [
     el('h2', '', `${ticket.ticketCode} — ${ticket.title}`),
     el('div', 'badges'),
-    el('p', 'muted', `Trạng thái: ${ticket.status} · Ưu tiên: ${ticket.priority}`),
+    el('p', 'muted', `Trạng thái: ${convStatusLabel} · Ưu tiên: ${convPriorityLabel}`),
   ];
   nodes[1].append(slaBadge(ticket));
   if (ticket.itAssetTicketCode) nodes[1].append(el('span', 'badge info', `IT Asset: ${ticket.itAssetTicketCode}`));
@@ -208,8 +210,10 @@ async function loadMyTickets() {
       const row = el('button', `ticket-row${state.selectedMineCode === t.ticketCode ? ' is-active' : ''}`);
       row.type = 'button';
       const top = el('div', 'badges');
-      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
-      row.append(top, el('strong', '', t.title), el('small', '', `${t.status} · ${formatDate(t.createdAt)}`));
+      const prioLabel = { low: 'Thấp', medium: 'Trung bình', high: 'Cao', urgent: 'Khẩn cấp' }[t.priority] || t.priority;
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', prioLabel), slaBadge(t));
+      const stLabel = { open: 'Đang mở', in_progress: 'Đang xử lý', waiting: 'Chờ phản hồi', resolved: 'Đã xử lý', closed: 'Đã đóng' }[t.status] || t.status;
+      row.append(top, el('strong', '', t.title), el('small', '', `${stLabel} · ${formatDate(t.createdAt)}`));
       row.addEventListener('click', () => openMyTicket(t.ticketCode));
       return row;
     }));
@@ -268,7 +272,8 @@ async function loadAgentQueue() {
       const row = el('button', `ticket-row${state.selectedId === t.id ? ' is-active' : ''}`);
       row.type = 'button';
       const top = el('div', 'badges');
-      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
+      const prioLabel = { low: 'Thấp', medium: 'Trung bình', high: 'Cao', urgent: 'Khẩn cấp' }[t.priority] || t.priority;
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', prioLabel), slaBadge(t));
       if (t.itAssetTicketCode) top.append(el('span', 'badge warn', `IT Asset: ${t.itAssetTicketCode}`));
       const statusText = { open: 'Đang mở', in_progress: 'Đang xử lý', waiting: 'Chờ phản hồi', resolved: 'Đã xử lý', closed: 'Đã đóng' }[t.status] || t.status;
       row.append(top, el('strong', '', t.title), el('small', '', `${t.requesterName} · ${statusText}`));

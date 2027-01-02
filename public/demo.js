@@ -9,11 +9,17 @@
     low: { firstResponse: 480, resolution: 2880 },
   };
   const STATUS_LABELS = {
-    open: 'Open',
+    open: 'Mở',
     in_progress: 'Đang xử lý',
     waiting: 'Chờ phản hồi',
     resolved: 'Đã xử lý',
     closed: 'Đã đóng',
+  };
+  const PRIORITY_LABELS = {
+    low: 'Thấp',
+    medium: 'Trung bình',
+    high: 'Cao',
+    urgent: 'Khẩn cấp',
   };
 
   const DEMO_EMPLOYEES = [
@@ -417,7 +423,7 @@
     const nodes = [
       el('h2', '', `${ticket.ticketCode} — ${ticket.title}`),
       badges,
-      el('p', 'muted', `Trạng thái: ${STATUS_LABELS[ticket.status] || ticket.status} · Ưu tiên: ${ticket.priority}`),
+      el('p', 'muted', `Trạng thái: ${STATUS_LABELS[ticket.status] || ticket.status} · Ưu tiên: ${PRIORITY_LABELS[ticket.priority] || ticket.priority}`),
     ];
     if (ticket.description) nodes.push(el('p', '', ticket.description));
 
@@ -507,7 +513,7 @@
       const row = el('button', `ticket-row${state.selectedMineCode === t.ticketCode ? ' is-active' : ''}`);
       row.type = 'button';
       const top = el('div', 'badges');
-      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', PRIORITY_LABELS[t.priority] || t.priority), slaBadge(t));
       row.append(top, el('strong', '', t.title), el('small', '', `${STATUS_LABELS[t.status] || t.status} · ${formatDate(t.createdAt)}`));
       row.addEventListener('click', () => {
         state.selectedMineCode = t.ticketCode;
@@ -565,7 +571,7 @@
       const row = el('button', `ticket-row${state.selectedId === t.id ? ' is-active' : ''}`);
       row.type = 'button';
       const top = el('div', 'badges');
-      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', t.priority), slaBadge(t));
+      top.append(el('span', 'badge info', t.ticketCode), el('span', 'badge', PRIORITY_LABELS[t.priority] || t.priority), slaBadge(t));
       if (t.itAssetTicketCode) top.append(el('span', 'badge warn', `IT Asset: ${t.itAssetTicketCode}`));
       row.append(top, el('strong', '', t.title), el('small', '', `${t.requesterName} · ${STATUS_LABELS[t.status] || t.status}`));
       row.addEventListener('click', () => {
