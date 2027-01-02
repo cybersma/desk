@@ -190,3 +190,38 @@ input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--acce
   .ticket-action-group select { flex: 1 1 140px; min-width: 0; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+#agent-status-filter { min-width: 162px; flex-shrink: 0; }
+.empty-queue { display: grid; gap: 10px; padding: 12px 4px; text-align: center; }
+.empty-queue-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--muted); cursor: pointer; flex-shrink: 0; }
+.theme-btn:hover { color: var(--text); border-color: var(--accent-border); }
+.theme-btn .icon-sun { display: none; }
+html[data-theme="dark"] .theme-btn .icon-moon { display: none; }
+html[data-theme="dark"] .theme-btn .icon-sun { display: block; }
+.lang-switch { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-subtle); flex-shrink: 0; }
+.lang-btn { border: 0; border-radius: 6px; padding: 4px 8px; background: transparent; color: var(--muted); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; line-height: 1.2; }
+.lang-btn.is-active { background: var(--accent-soft); color: var(--accent-dark); }
+html[data-theme="dark"] {
+  --bg: #0c111b;
+  --surface: #131b2b;
+  --surface-subtle: #1a2438;
+  --border: #25324a;
+  --border-soft: #1e293b;
+  --text: #e8eef7;
+  --muted: #93a3bd;
+  --accent-soft: rgba(243, 128, 32, .18);
+  --accent-border: rgba(243, 128, 32, .45);
+  --accent-dark: #fdba74;
+  --info-soft: rgba(59, 130, 246, .18);
+  --info: #93c5fd;
+  --success-soft: rgba(34, 197, 94, .16);
+  --success: #4ade80;
+  --danger-soft: rgba(239, 68, 68, .18);
+  --danger: #f87171;
+  --warn-soft: rgba(245, 158, 11, .18);
+  --warn: #fbbf24;
+}
+html[data-theme="dark"] input, html[data-theme="dark"] select, html[data-theme="dark"] textarea {
+  background: var(--surface-subtle); color: var(--text); border-color: var(--border);
+}

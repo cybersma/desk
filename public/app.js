@@ -1,3 +1,63 @@
+function readSharedCookie(name) {
+  const m = (document.cookie || '').match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function writeSharedCookie(name, value) {
+  let c = `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=31536000; SameSite=Lax`;
+  if (location.hostname === 'cybersma.org' || location.hostname.endsWith('.cybersma.org')) c += '; Domain=.cybersma.org';
+  if (location.protocol === 'https:') c += '; Secure';
+  document.cookie = c;
+}
+function currentLang() {
+  const stored = localStorage.getItem('cybersma_lang') || readSharedCookie('cybersma_lang') || 'vi';
+  return stored === 'en' ? 'en' : 'vi';
+}
+function applyDeskTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('cybersma_theme', next);
+  writeSharedCookie('cybersma_theme', next);
+}
+function applyDeskLang(lang) {
+  const next = lang === 'en' ? 'en' : 'vi';
+  localStorage.setItem('cybersma_lang', next);
+  writeSharedCookie('cybersma_lang', next);
+  document.documentElement.lang = next;
+  document.querySelectorAll('[data-lang-btn]').forEach(btn => {
+    const active = btn.dataset.langBtn === next;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  const en = next === 'en';
+  const setTxt = (sel, text) => { const n = document.querySelector(sel); if (n) n.textContent = text; };
+  setTxt('[data-mode="submit"]', en ? 'Submit request' : 'Gửi yêu cầu');
+  setTxt('#mine-tab', en ? 'My tickets' : 'Ticket của tôi');
+  setTxt('[data-mode="track"]', en ? 'Track ticket' : 'Tra cứu mã cũ');
+  setTxt('#agent-tab', en ? 'Agent queue' : 'Hàng đợi Agent');
+  setTxt('#logout-btn', en ? 'Sign out' : 'Đăng xuất');
+  setTxt('#employee-logout-btn', en ? 'Sign out' : 'Đăng xuất');
+  setTxt('#sso-login-btn', en ? 'IT Admin sign in' : 'Đăng nhập IT Admin');
+  const search = document.getElementById('agent-search');
+  if (search) search.placeholder = en ? 'Search code, title, email...' : 'Tìm mã, tiêu đề, email...';
+  const firstOpt = document.querySelector('#agent-status-filter option[value=""]');
+  if (firstOpt) firstOpt.textContent = en ? 'All statuses' : 'Tất cả trạng thái';
+  const emptyDetail = document.querySelector('#agent-detail > p.muted');
+  if (emptyDetail && !state.selectedId) {
+    emptyDetail.textContent = en ? 'Select a ticket on the left to view details, linked IT Asset devices, and reply.' : 'Chọn một ticket bên trái để xem chi tiết, thiết bị IT Asset liên quan và phản hồi.';
+  }
+}
+(function initPrefs() {
+  const initialTheme = localStorage.getItem('cybersma_theme') || readSharedCookie('cybersma_theme') || 'light';
+  document.documentElement.dataset.theme = initialTheme === 'dark' ? 'dark' : 'light';
+  document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
+    applyDeskTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+  document.querySelectorAll('[data-lang-btn]').forEach(btn => {
+    btn.addEventListener('click', () => applyDeskLang(btn.dataset.langBtn));
+  });
+  applyDeskLang(currentLang());
+})();
+
 const state = {
   me: null,
   employee: null,
@@ -265,7 +325,25 @@ async function loadAgentQueue() {
 
     const list = document.getElementById('agent-ticket-list');
     if (!state.tickets.length) {
-      list.replaceChildren(el('p', 'muted', 'Không có ticket nào phù hợp.'));
+      const box = el('div', 'empty-queue');
+      box.append(el('p', 'muted', currentLang() === 'en' ? 'No matching tickets yet.' : 'Chưa có ticket nào trong hàng đợi.'));
+      const actions = el('div', 'empty-queue-actions');
+      const createBtn = el('button', 'btn-primary btn-sm', currentLang() === 'en' ? 'Submit first ticket' : 'Tạo ticket đầu tiên');
+      createBtn.type = 'button';
+      createBtn.addEventListener('click', () => switchMode('submit'));
+      const copyBtn = el('button', 'btn-ghost btn-sm', currentLang() === 'en' ? 'Copy request link' : 'Sao chép link gửi yêu cầu');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(location.origin);
+          toast(currentLang() === 'en' ? 'Request link copied.' : 'Đã sao chép đường dẫn gửi yêu cầu cho nhân viên.');
+        } catch {
+          toast(location.origin);
+        }
+      });
+      actions.append(createBtn, copyBtn);
+      box.append(actions);
+      list.replaceChildren(box);
       return;
     }
     list.replaceChildren(...state.tickets.map(t => {
